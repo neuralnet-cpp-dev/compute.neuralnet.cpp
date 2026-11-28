@@ -689,12 +689,18 @@ int main(int argc, char* argv[])
             std::unique_ptr<nn::Optimizer> opt_cpu, opt_gpu;
             if (ok)
             {
-                opt_cpu =
+                auto opt_cpu_r =
                     nn::create_optimizer(name, *cpu_engine, std::vector<nn::TensorRef>{*p_cpu_r},
                                          std::vector<nn::TensorRef>{*g_cpu_r}, Scalar{1e-3f});
-                opt_gpu =
+                auto opt_gpu_r =
                     nn::create_optimizer(name, *gpu_engine, std::vector<nn::TensorRef>{*p_gpu_r},
                                          std::vector<nn::TensorRef>{*g_gpu_r}, Scalar{1e-3f});
+                ok = opt_cpu_r.has_value() && opt_gpu_r.has_value();
+                if (ok)
+                {
+                    opt_cpu = std::move(*opt_cpu_r);
+                    opt_gpu = std::move(*opt_gpu_r);
+                }
             }
             if (!ok || !opt_cpu || !opt_gpu)
             {
