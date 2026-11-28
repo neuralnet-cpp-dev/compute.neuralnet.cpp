@@ -146,6 +146,30 @@ enum class Precision : std::uint8_t
     return {};
 }
 
+// ══════════════════════════════════════════════════════════════════════════
+// WeightQuant — 权重三值量化声明（docs/internal/21-quantized-weights.md §4.7）
+//
+// 描述"这一层的线性投影是不是 BitLinear（三值权重 1.58-bit + STE）"：
+//   None  = 普通 Linear（f32/f16 权重）
+//   T1_58 = BitLinear（param=T1_58；latent 仍 f32，量化缓冲是派生物、不落盘）
+// **缺键 → None**：旧模型文件（没有 weight_quant 键）读回 None，参数条数/顺序
+// 不变 → 无需升 MODEL_VERSION。
+//
+// 为什么放在精度词汇头：L2 层基类（compute_layer_base.hpp 的
+// effective_weight_quant 与各层的线性子层工厂）需要这个词，而它的另一半
+// `Precision::T1_58` 就在这里；放到 L3 的 model_spec.hpp 会让 L2 反向依赖 L3
+// （并顺带把 KVRecord 拖进每个层 TU）。
+// ══════════════════════════════════════════════════════════════════════════
+enum class WeightQuant : std::uint32_t
+{
+    None = 0,
+    T1_58 = 1,
+};
+
+// WeightQuant → CLI/日志/序列化用短名（唯一命名口径；与 Precision::T1_58 同词法）
+[[nodiscard]] inline const char* weight_quant_name(WeightQuant q) noexcept
+{ return q == WeightQuant::T1_58 ? "t1_58" : "none"; }
+
 // 序列化 tag（v5，§11.3）：沿用 v4 数值，避免 v4 文件被误读：
 //   0=f32、1=f64（占位）、2=f16、3=bf16（保留）、4=t1_58（P2 打包权重用）
 [[nodiscard]] constexpr std::uint8_t precision_tag(Precision p) noexcept
