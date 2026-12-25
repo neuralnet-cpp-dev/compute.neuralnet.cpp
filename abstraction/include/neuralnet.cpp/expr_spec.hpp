@@ -137,6 +137,12 @@ enum class ExprOperandKind : uint8_t
     // 仅允许出现在 fold 的 finalize（向量域逐列求值）；idx 恒 0（单槽，
     // 多槽留位）。veclen=0（标量域 fold）时校验拒绝。
     VecState = 10,
+    // ── fold 第二收缩段（FoldSpec.matmul_b）的输出操作数（fold v3）──
+    // 语义同 Matmul，读第二段的 C2(r,c)。仅 fold body 可用，且要求
+    //   f.matmul_b 存在（校验拒绝其余情形）。idx 恒 0。
+    // 用途：注意力反向的 dP = dO·Vᵀ（第一段给 S = Q·Kᵀ），两段共用同一
+    //   网格/PC（f.matmul_b 的 k/batch 必须与 f.matmul 相同，校验强制）。
+    Matmul2 = 11,
 };
 
 // 操作数：2 字节（kind + idx），指令布局紧凑、可序列化、未来可入 push constant
@@ -343,6 +349,13 @@ struct FoldSpec
     // ── fold v2 双域扩展（默认值 = 纯 fold v1 行为）──
     std::uint32_t vec_state_len = 0;  // 行向量态长度（0=无；输出列数）
     std::optional<MatmulSpec> matmul;   // 键域内层收缩段（块局部，N=k 全轴）
+    // ── fold v3：第二内层收缩段（与 matmul 同网格/同共享预载，经 Matmul2
+    //    操作数读取）──
+    // 约束（validate 强制）：① 必须与 matmul 同时存在；② k / batch 必须
+    //   **逐值相同**（两段共用同一 PC 槽与 Ash 容量档——注意力反向的两段
+    //   都是沿 d_k 收缩、同一 (batch, seq) 网格）；③ a/b 槽位、transA/transB
+    //   是结构 → 进 key（同 matmul）。两段都参与 body 链，块首一次算完。
+    std::optional<MatmulSpec> matmul_b;
     std::optional<VecAccSpec> vecacc;   // 行向量态块更新
     // 行界整块跳过 / tri_skip（上三角类掩码的 codegen 恒等优化；仅注意力
     //   fold 构造非 Plain 置位；进 key——结构/codegen 分歧点）：生成器把块内
@@ -375,7 +388,9 @@ struct FoldSpec
         //   BatchMod/BatchCol 是**视图 kind**（经 Input 操作数访问，Input 已=1，
         //   保守偏元素类：掩码链只进权重/归约源、不直接写状态，无碍）。
         //   VecState 不允许出现在 body（validate 拒）。
-        if (k == ExprOperandKind::Matmul || k == ExprOperandKind::Col) return 1;
+        if (k == ExprOperandKind::Matmul || k == ExprOperandKind::Matmul2 ||
+            k == ExprOperandKind::Col)
+            return 1;
         if (k == ExprOperandKind::Row || k == ExprOperandKind::Batch ||
             k == ExprOperandKind::Const || k == ExprOperandKind::RParam)
             return 0;
@@ -745,6 +760,15 @@ struct FusedKernelMeta
             feed(&s.fold->matmul->b_input, 1);
             feed(&s.fold->matmul->transA, 1);
             feed(&s.fold->matmul->transB, 1);
+        }
+        // fold v3 第二收缩段：槽位 + 转置是结构 → 进 key（k/batch 已校验与
+        //   第一段逐值相同，共用 PC 槽，不进 key）
+        if (s.fold->matmul_b)
+        {
+            feed(&s.fold->matmul_b->a_input, 1);
+            feed(&s.fold->matmul_b->b_input, 1);
+            feed(&s.fold->matmul_b->transA, 1);
+            feed(&s.fold->matmul_b->transB, 1);
         }
         if (s.fold->vecacc)
         {
@@ -1191,6 +1215,17 @@ inline constexpr std::uint32_t EXPR_MATMUL_KSPLIT_MAX_S = 8;
             if (f.matmul->k > FOLD_MAX_MMK)
                 EX_FAIL("validate_expr_spec: fold matmul k exceeds shared preload cap (1024)");
         }
+        // fold v3 第二收缩段：必须依附第一段（共享 mm_k/mm_batch PC 槽与
+        //   Ash 容量档），且两段的 k/batch 逐值相同（同一网格语义）
+        if (f.matmul_b)
+        {
+            if (!f.matmul)
+                EX_FAIL("validate_expr_spec: fold matmul_b requires fold matmul segment");
+            if (f.matmul_b->a_input >= num_inputs || f.matmul_b->b_input >= num_inputs)
+                EX_FAIL("validate_expr_spec: fold matmul_b input out of range");
+            if (f.matmul_b->k != f.matmul->k || f.matmul_b->batch != f.matmul->batch)
+                EX_FAIL("validate_expr_spec: fold matmul_b k/batch must equal fold matmul");
+        }
         // tri_skip 的 Row/m_per 网格语义取自 mm.batch——无 mm 段时生成器
         //   会引用未声明的 m_per（glslc 报错但定位差），此处静态拒绝
         if (f.tri_skip && !f.matmul)
@@ -1216,6 +1251,8 @@ inline constexpr std::uint32_t EXPR_MATMUL_KSPLIT_MAX_S = 8;
             //   允许（掩码折叠与内层收缩消费；语义与既有 batched 网格一致）
             if (k == ExprOperandKind::Matmul && !has_mm)
                 EX_FAIL("validate_expr_spec: fold: Matmul operand without fold matmul segment");
+            if (k == ExprOperandKind::Matmul2 && !f.matmul_b)
+                EX_FAIL("validate_expr_spec: fold: Matmul2 operand without fold matmul_b segment");
             if ((k == ExprOperandKind::Row || k == ExprOperandKind::Col ||
                  k == ExprOperandKind::Batch) &&
                 !has_mm)
@@ -1494,6 +1531,9 @@ inline constexpr std::uint32_t EXPR_MATMUL_KSPLIT_MAX_S = 8;
                 EX_FAIL("validate_expr_spec: rparam index out of range");
             if (op.kind == static_cast<uint8_t>(ExprOperandKind::Matmul) && !spec.matmul)
                 EX_FAIL("validate_expr_spec: Matmul operand without matmul segment");
+            // Matmul2 只服务 fold body（第二收缩段）；顶层指令/尾链一律拒
+            if (op.kind == static_cast<uint8_t>(ExprOperandKind::Matmul2))
+                EX_FAIL("validate_expr_spec: Matmul2 operand outside fold body");
         }
     }
 
@@ -1553,6 +1593,8 @@ inline constexpr ExprOperand reduce(std::uint8_t r)
 { return {4, r}; } // 引用归约指令 dst
 inline constexpr ExprOperand matmul_op()
 { return {5, 0}; } // 引用前置 matmul 段输出
+inline constexpr ExprOperand matmul_op2()
+{ return {11, 0}; } // 引用 fold 第二收缩段（FoldSpec.matmul_b）输出
 inline constexpr ExprOperand row()
 { return {6, 0}; } // 当前行号（batch 内）
 inline constexpr ExprOperand col()

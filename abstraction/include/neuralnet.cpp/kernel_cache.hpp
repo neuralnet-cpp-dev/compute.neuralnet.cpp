@@ -45,7 +45,9 @@ using kvrec::KeyValueRecord;
 //   shared 会互相覆盖；同 v4 键但语义不同，再作废一次）。
 // v6（2026-11-14）：invert_kv 默认关（A/B 回退 fold +109% / e2e +19%）；
 //   同 key 默认路径回到非反转循环，须作废 v5 的 invert 缓存。
-inline constexpr const char* kKernelCacheGeneratorVersion = "6";
+// v7（fold v3）：FoldSpec 增加 matmul_b（第二收缩段）+ Matmul2 操作数；生成器
+//   多一套 Ash2/smm2 发射。旧缓存 shader 不含第二段 → 必须整代作废。
+inline constexpr const char* kKernelCacheGeneratorVersion = "7";
 inline constexpr std::uint64_t kKernelCacheFormatVersion = 1;
 
 // KVRecord 里每条 kernel 一个字段，前缀 "kernel." + K。
@@ -278,6 +280,9 @@ inline void write_fold(ByteWriter& w, const FoldSpec& f)
     w.u32(f.vec_state_len);
     w.u8(f.matmul ? 1 : 0);
     if (f.matmul) write_matmul(w, *f.matmul);
+    // fold v3 第二收缩段（可选；与 matmul 同网格）
+    w.u8(f.matmul_b ? 1 : 0);
+    if (f.matmul_b) write_matmul(w, *f.matmul_b);
     w.u8(f.vecacc ? 1 : 0);
     if (f.vecacc) write_vecacc(w, *f.vecacc);
     w.u8(f.tri_skip ? 1 : 0);
@@ -288,13 +293,20 @@ inline bool read_fold(ByteReader& r, FoldSpec& f)
         !read_instr_seq(r, f.body) || !read_instr_seq(r, f.finalize))
         return false;
     if (!r.u32(f.vec_state_len)) return false;
-    std::uint8_t has_mm, has_va, tri;
+    std::uint8_t has_mm, has_mm_b, has_va, tri;
     if (!r.u8(has_mm)) return false;
     if (has_mm)
     {
         MatmulSpec m;
         if (!read_matmul(r, m)) return false;
         f.matmul = m;
+    }
+    if (!r.u8(has_mm_b)) return false;
+    if (has_mm_b)
+    {
+        MatmulSpec m;
+        if (!read_matmul(r, m)) return false;
+        f.matmul_b = m;
     }
     if (!r.u8(has_va)) return false;
     if (has_va)

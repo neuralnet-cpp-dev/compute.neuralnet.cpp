@@ -2044,6 +2044,11 @@ public:
             if (f.matmul->a_input < inputs.size()) used_body[f.matmul->a_input] = 1;
             if (f.matmul->b_input < inputs.size()) used_body[f.matmul->b_input] = 1;
         }
+        if (f.matmul_b)
+        {
+            if (f.matmul_b->a_input < inputs.size()) used_body[f.matmul_b->a_input] = 1;
+            if (f.matmul_b->b_input < inputs.size()) used_body[f.matmul_b->b_input] = 1;
+        }
         if (f.vecacc && f.vecacc->b_input < inputs.size())
             used_body[f.vecacc->b_input] = 1;
         for (const auto& ins : spec.instrs)
@@ -2120,19 +2125,25 @@ public:
             }
             if (!is_vecb && !is_tag_table && !is_rowvec && f.matmul &&
                 (k == static_cast<std::size_t>(f.matmul->a_input) ||
-                 k == static_cast<std::size_t>(f.matmul->b_input)))
+                 k == static_cast<std::size_t>(f.matmul->b_input) ||
+                 (f.matmul_b && (k == static_cast<std::size_t>(f.matmul_b->a_input) ||
+                                 k == static_cast<std::size_t>(f.matmul_b->b_input)))))
             {
-                const bool is_a = (k == static_cast<std::size_t>(f.matmul->a_input));
-                const bool tr = is_a ? (f.matmul->transA != 0) : (f.matmul->transB != 0);
-                const std::size_t batch = f.matmul->batch;
-                const std::size_t mm_k = f.matmul->k;
+                // 命中哪个收缩段就按哪段的转置/槽位规则核对（两段 k/batch 相同）
+                const bool in_b = f.matmul_b && !(k == static_cast<std::size_t>(f.matmul->a_input) ||
+                                                  k == static_cast<std::size_t>(f.matmul->b_input));
+                const MatmulSpec& mm = in_b ? *f.matmul_b : *f.matmul;
+                const bool is_a = (k == static_cast<std::size_t>(mm.a_input));
+                const bool tr = is_a ? (mm.transA != 0) : (mm.transB != 0);
+                const std::size_t batch = mm.batch;
+                const std::size_t mm_k = mm.k;
                 const std::size_t m_per = (batch > 0 && rows % batch == 0) ? rows / batch : rows;
                 // 形状按 MatmulSpec 布局核对（同 eval_expr_impl 的 matmul 分支）：
                 //   A: trans0 → (rows, mm_k)；trans1 → (batch*mm_k, m_per)
                 //   B: trans0 → (batch*mm_k, K)；trans1 → (batch*K, mm_k)
                 //   其中 mm_k=内层收缩、K=fold 收缩轴=网格列数
-                const std::size_t nb_a = batch / gqa_ratio_of(spec, f.matmul->a_input);
-                const std::size_t nb_b = batch / gqa_ratio_of(spec, f.matmul->b_input);
+                const std::size_t nb_a = batch / gqa_ratio_of(spec, mm.a_input);
+                const std::size_t nb_b = batch / gqa_ratio_of(spec, mm.b_input);
                 const std::size_t er =
                     is_a ? (tr ? nb_a * mm_k : rows) : (tr ? nb_b * K : nb_b * mm_k);
                 const std::size_t ec = is_a ? (tr ? m_per : mm_k) : (tr ? mm_k : K);
@@ -2216,43 +2227,49 @@ public:
         //   内核不再二次进池），避免小块并行区反复唤醒 worker 的开销。
         //   逐位一致：任务边界与全宽调用的 BLOCK_SIZE 分块边界重合（<8 列的
         //   尾巴并进同一边界的上一块），每个元素的 j 子块 / 归约顺序不变。
+        // fold 收缩段（第一段；fold v3 时再加第二段）：同一套分块/三角调度，
+        //   逐段算整张 C(row, gk)。两段的 k/batch 由 validate 强制相同，
+        //   tri_skip 的三角语义也共享（第一段装 S，第二段装同网格的 dP）。
         Matrix matmul_out;
         std::span<const Scalar> mmc;
-        if (fmm)
+        Matrix matmul_out_b;
+        std::span<const Scalar> mmc_b;
+        const auto compute_mm = [&](const MatmulSpec& fmm,
+                                    Matrix& out) -> std::span<const Scalar>
         {
-            const std::size_t inner = fmm->k;
+            const std::size_t inner = fmm.k;
             const std::size_t n_out = K;
-            matmul_out = Matrix(rows, n_out);
-            auto mm_span = matmul_out.span();
+            out = Matrix(rows, n_out);
+            auto mm_span = out.span();
             // 单块调度：A 行片 [m0,m0+mt) × B 列片 [j0,j0+nt) → c（行步长 nt）。
             //   非 tri_skip 时 m0=0/j0=0/mt=m_per/nt=n_out，与旧路径参数逐一相同。
             const auto mm_block = [&](std::size_t b, std::size_t m0, std::size_t mt,
                                       std::size_t j0, std::size_t nt, Scalar* c_base)
             {
-                const std::size_t bA = b / gqa_ratio_of(spec, fmm->a_input);
-                const std::size_t bB = b / gqa_ratio_of(spec, fmm->b_input);
-                const auto& as = spans[fmm->a_input];
-                const auto& bs = spans[fmm->b_input];
+                const std::size_t bA = b / gqa_ratio_of(spec, fmm.a_input);
+                const std::size_t bB = b / gqa_ratio_of(spec, fmm.b_input);
+                const auto& as = spans[fmm.a_input];
+                const auto& bs = spans[fmm.b_input];
                 auto c_blk = std::span<Scalar>(c_base, mt * nt);
                 // A：trans0 → (batch·m, inner)，行片起点 m0·inner；trans1 →
                 //   (batch·inner, m)，列片起点 m0（行步长仍为全宽 m_per）
-                const Scalar* a_t = fmm->transA ? as.data() + bA * inner * m_per + m0
+                const Scalar* a_t = fmm.transA ? as.data() + bA * inner * m_per + m0
                                                 : as.data() + bA * m_per * inner + m0 * inner;
                 const auto a_span =
-                    std::span<const Scalar>(a_t, fmm->transA ? inner * m_per - m0 : mt * inner);
+                    std::span<const Scalar>(a_t, fmm.transA ? inner * m_per - m0 : mt * inner);
                 // B：trans0 → (batch·inner, n)，列片起点 j0（行步长 n_out）；
                 //   trans1 → (batch·n, inner)，行片起点 j0（行步长 inner）
                 const Scalar* b_t =
-                    bs.data() + bB * inner * n_out + (fmm->transB ? j0 * inner : j0);
+                    bs.data() + bB * inner * n_out + (fmm.transB ? j0 * inner : j0);
                 const auto b_span = std::span<const Scalar>(
-                    b_t, fmm->transB ? (n_out - j0) * inner : inner * n_out - j0);
-                if (!fmm->transA && !fmm->transB)
+                    b_t, fmm.transB ? (n_out - j0) * inner : inner * n_out - j0);
+                if (!fmm.transA && !fmm.transB)
                     Matrix::multiply_to_span(c_blk, mt, nt, a_span, mt, inner, b_span, inner,
                                              n_out);
-                else if (!fmm->transA && fmm->transB)
+                else if (!fmm.transA && fmm.transB)
                     Matrix::multiply_transposed_to_span(c_blk, mt, nt, a_span, mt, inner,
                                                         b_span, n_out, inner);
-                else if (fmm->transA && !fmm->transB)
+                else if (fmm.transA && !fmm.transB)
                     Matrix::transpose_multiply_to_span(c_blk, mt, nt, a_span, inner, m_per,
                                                        b_span, inner, n_out);
                 else
@@ -2321,8 +2338,10 @@ public:
                     exstl::parallel_for_blocks(tasks.begin(), tasks.end(), run_task);
                 }
             }
-            mmc = mm_span;
-        }
+            return std::span<const Scalar>(mm_span);
+        };
+        if (fmm) mmc = compute_mm(*fmm, matmul_out);
+        if (f.matmul_b) mmc_b = compute_mm(*f.matmul_b, matmul_out_b);
 
         // 输入视图读（列 = 全局收缩下标 gk；双域 fold 加 BatchMod/BatchCol 掩码钩子）
         const auto view_read = [&](std::size_t k, std::size_t r, std::size_t gk) -> Scalar
@@ -2425,6 +2444,8 @@ public:
                     return view_read(op.idx, r, gk);
                 case static_cast<uint8_t>(ExprOperandKind::Matmul):
                     return mm_at(r, gk);
+                case static_cast<uint8_t>(ExprOperandKind::Matmul2):
+                    return mmc_b.empty() ? Scalar{0} : mmc_b[r * K + gk];
                 case static_cast<uint8_t>(ExprOperandKind::Row):
                     return fmm ? static_cast<Scalar>(r % m_per) : Scalar{0};
                 case static_cast<uint8_t>(ExprOperandKind::Col):

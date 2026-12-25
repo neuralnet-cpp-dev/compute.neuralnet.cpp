@@ -1870,6 +1870,7 @@ inline std::string generate_glsl_fold_v2(const std::string& name, const ExprSpec
     constexpr std::uint32_t VA_ACC = 4u;
     const std::size_t n_inputs = spec.views.size();
     const bool has_mm = f.matmul.has_value();
+    const bool has_mm_b = f.matmul_b.has_value();
     // ── Step A（T9 KV 复用）：注意力形态（mm + vecacc）循环反转 ─────────────
     // k0 外层、ri 内层 ⇒ 同一 k0 块上相邻两行背靠背读同一 K/V tile → L2 命中
     // （原 ri 外层时行 0 扫完全部 k0 才轮到行 1，tile 已被挤出）。状态/ob 按行
@@ -1878,7 +1879,9 @@ inline std::string generate_glsl_fold_v2(const std::string& name, const ExprSpec
     // CE fold（无 mm）等非注意力形态不走此路径。
     // ⚠ invert_kv 须在 bar/kv_rd 等 lambda 之前定义（发射头注释用到）。
     // 默认关（A/B 回退：fold +109% / e2e +19%，见 history）；NN_FOLD_INVERT=1 才开。
-    const bool invert_kv = has_mm && f.vecacc.has_value() && [] {
+    // fold v3（第二收缩段）恒走非反转形态：反转路径的 Ash 按行分槽、与第二段
+    //   的独立预载槽叠加会把 shared 预算与屏障结构翻倍，收益未经实测。
+    const bool invert_kv = has_mm && !has_mm_b && f.vecacc.has_value() && [] {
         const char* v = std::getenv("NN_FOLD_INVERT");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
@@ -1983,6 +1986,13 @@ inline std::string generate_glsl_fold_v2(const std::string& name, const ExprSpec
             L << "shared float Ash[" << expr_spec_fold_mmk_cap(spec) << "];\n";
         L << "shared float spart[" << EXPR_FOLD_BLOCK << "][" << (256u / EXPR_FOLD_BLOCK) << "];\n";
         L << "shared float smm[" << EXPR_FOLD_BLOCK << "];\n";
+    }
+    if (has_mm_b)
+    {
+        // fold v3 第二收缩段：独立 A 预载槽 + 结果槽；协作归约复用 spart
+        //   （两段在块首串行算，中间有屏障，寿命不重叠）。
+        L << "shared float Ash2[" << expr_spec_fold_mmk_cap(spec) << "];\n";
+        L << "shared float smm2[" << EXPR_FOLD_BLOCK << "];\n";
     }
     if (f.vecacc && !has_mm)
         // vecacc 末尾跨线程列归约槽（每线程一槽，256 槽）；有 mm 段时复用
@@ -2108,6 +2118,21 @@ inline std::string generate_glsl_fold_v2(const std::string& name, const ExprSpec
               << in_rd(f.matmul->a_input, "(" + a_blk + " * m_per + row_in) * mm_k + d") << ";\n";
         L << "      }\n";
         bar("      barrier();   // Ash 就绪（每行预载，块循环前一次）\n");
+        if (has_mm_b)
+        {
+            // fold v3：第二段 A 操作数（如 dO）按同一行预载规则装入 Ash2
+            const MatmulSpec& mb = *f.matmul_b;
+            const std::string a_blk_b = gqa_blk_expr(spec, mb.a_input);
+            L << "      for (uint d = tid; d < mm_k; d += 256u) {\n";
+            if (mb.transA)
+                L << "        Ash2[d] = "
+                  << in_rd(mb.a_input, "(" + a_blk_b + " * mm_k + d) * m_per + row_in") << ";\n";
+            else
+                L << "        Ash2[d] = "
+                  << in_rd(mb.a_input, "(" + a_blk_b + " * m_per + row_in) * mm_k + d") << ";\n";
+            L << "      }\n";
+            bar("      barrier();   // Ash2 就绪（第二收缩段 A 预载）\n");
+        }
     }
     // 状态初值（每行重置）
     for (std::uint8_t s = 0; s < f.num_state; ++s)
@@ -2177,6 +2202,9 @@ inline std::string generate_glsl_fold_v2(const std::string& name, const ExprSpec
             // mm 段结果已在块首协作算入 smm[]（见块循环头）——链内直接读，
             //   不做现场串行 Σ_d（现场串行结构是吞吐回退主因）
             return "smm[" + jv + "]";
+        case static_cast<uint8_t>(ExprOperandKind::Matmul2):
+            // fold v3 第二收缩段结果（与 smm 同块同 jm 布局）
+            return "smm2[" + jv + "]";
         case static_cast<uint8_t>(ExprOperandKind::Row):
             // 尾链（'T'）= 输出网格行号（与正常主链同源：无 f.matmul 时
             //   batch 分解恒等 → 直接 row；有 f.matmul 走 m_per 取模）；
@@ -2284,6 +2312,32 @@ inline std::string generate_glsl_fold_v2(const std::string& name, const ExprSpec
         L << "          smm[jm] = s;\n";
         L << "        }\n";
         bar("        barrier();   // smm 就绪（链/归约的 Matmul 操作数读它）\n");
+        if (has_mm_b)
+        {
+            // ── fold v3 第二收缩段：同一 k0/valid/jm/grp 映射，A 用 Ash2，
+            //    结果落 smm2；spart 复用（上一段的 barrier 已确保读毕）。
+            const MatmulSpec& m2 = *f.matmul_b;
+            const std::string b_blk2 = gqa_blk_expr(spec, m2.b_input);
+            L << "        float part2 = 0.0;\n";
+            L << "        if (jm < valid) {\n";
+            L << "          for (uint d = grp; d < mm_k; d += " << NG << "u) {\n";
+            if (m2.transB)
+                L << "            part2 += Ash2[d] * "
+                  << kv_rd(m2.b_input, "(" + b_blk2 + " * cols + (k0 + jm)) * mm_k + d") << ";\n";
+            else
+                L << "            part2 += Ash2[d] * "
+                  << kv_rd(m2.b_input, "(" + b_blk2 + " * mm_k + d) * cols + (k0 + jm)") << ";\n";
+            L << "          }\n";
+            L << "        }\n";
+            L << "        spart[jm][grp] = part2;\n";
+            bar("        barrier();\n");
+            L << "        if (grp == 0u) {\n";
+            L << "          float s2 = 0.0;\n";
+            L << "          for (uint g = 0u; g < " << NG << "u; ++g) s2 += spart[jm][g];\n";
+            L << "          smm2[jm] = s2;\n";
+            L << "        }\n";
+            bar("        barrier();   // smm2 就绪（Matmul2 操作数读它）\n");
+        }
     }
     std::vector<ExprInstr> chain;
     // ── 链出口活跃性（#P3：死存储消除）──────────────────────────────────
