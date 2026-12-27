@@ -213,18 +213,11 @@ template <typename E>
 // ══════════════════════════════════════════════════════════════════════════
 // eval_into_span — 把逐元素表达式写进既有 span（eval_cpu / compute_into 共用）
 //
-// 与逐元素原语（algebra_matrix 的 apply/transform/原地运算）**同构**：
-//   - n < kDslParallelThreshold：串行计数循环 + NN_VECTORIZE_PRAGMA
-//   - n ≥ kDslParallelThreshold：自建分块并行，块内同样是**带向量化提示的裸
-//     指针计数循环**（不用 exstl::for_each(iota)：其分块内层在池里，无法为该
-//     循环单独加向量化提示——池被多种读写模式复用，不能全局 assume_safety；
-//     实测大张量下慢 1.3–1.5 倍）
-// NN_VECTORIZE_PRAGMA（clang `loop vectorize(assume_safety)` / GCC ivdep）是
-// 关键：内层循环读写的是多个"来源未知"的指针（目标 + 各叶子），编译器无法
-// 证明互不别名；不给提示时不向量化，实测逐元素 add 慢 3 倍以上。
-// 语义安全性：本循环是纯 map —— 每个输出元素只依赖**同一下标**的输入，
-// 先读完再写回。无论目标是否与某输入同 buffer，向量化后的"载入同下标向量
-// →计算→存回"与串行逐一读改写逐字节一致（无跨下标依赖）。
+// 串行和分块并行都使用计数循环，由编译器自行决定能否向量化。
+// 不在这两个通用求值循环上使用 NN_VECTORIZE_PRAGMA：Clang 23.1.8 在
+// AVX-512、-O2/ThinLTO 下，曾将预绑定归约节点的判空与 i/cols 广播
+// 错误合并为整向量共享同一行号，非整齐列宽时会破坏梯度。
+// 普通原语的优化提示保留；不要为了这一处缺陷全局关闭 LTO 或 SIMD。
 //
 // 门控说明：这里用 kDslParallelThreshold（131072）而非全局 exstl::PARALLEL_THRESHOLD
 // （524288）。全局值是按"裸 add 的内存带宽回本点"标的；而本路径折叠的是
@@ -240,7 +233,6 @@ template <typename E> inline void eval_into_span(const E& e, Span d_span, std::s
     if (n == 0) return;
     if (n < kDslParallelThreshold)
     {
-        NN_VECTORIZE_PRAGMA
         for (std::size_t i = 0; i < n; ++i)
             d[i] = eval_with_cols(e, i, cols);
         return;
@@ -263,7 +255,6 @@ template <typename E> inline void eval_into_span(const E& e, Span d_span, std::s
                                  const std::size_t off = c * base + std::min(c, rem);
                                  const std::size_t len = base + (c < rem ? 1 : 0);
                                  Scalar* dc = d + off;
-                                 NN_VECTORIZE_PRAGMA
                                  for (std::size_t k = 0; k < len; ++k)
                                      dc[k] = eval_with_cols(e, off + k, cols);
                              });
@@ -1543,7 +1534,7 @@ template <typename E>
     // 实测本机单线程写满 1.57MB 要 0.50ms（~3.2 GB/s），是纯浪费。
     Matrix out = Matrix::make_uninitialized(rows, cols);
     // eval_into_span 与 algebra_matrix 的逐元素原语（apply/transform）同构：
-    // 串行 + 向量化提示 / 阈值以上分块并行，向量化与并行结构一致。
+    // 串行或阈值以上分块并行；由编译器自行判断向量化。
     eval_into_span(e, out.span(), cols);
     // 多精度：f16 目标 = f32 参考求值 + 输出舍入到 f16（§7.2；round-half-to-even
     // 由 f16 赋值语义保证）。f32 目标 = 直通写入，无额外转换。

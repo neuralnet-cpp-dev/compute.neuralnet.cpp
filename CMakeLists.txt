@@ -326,6 +326,9 @@ endfunction()
 nn_add_engine_test(expr_graph_test tests/expr_graph_test.cpp)
 target_link_libraries(expr_graph_test PRIVATE nn_cpu)
 
+nn_add_engine_test(expr_cpu_reduce_test tests/expr_cpu_reduce_test.cpp)
+target_link_libraries(expr_cpu_reduce_test PRIVATE nn_cpu)
+
 # ── 线程池任务异常闸门（审查报告-2026-11-09 #C1）────────────────────────
 # 任务体抛异常只在异常构建下可复现：目录级 -fno-exceptions 下 bad_alloc 直接
 # terminate、根本没有可捕获的异常。故本目标反向覆盖为 -fexceptions（MSVC 默认
