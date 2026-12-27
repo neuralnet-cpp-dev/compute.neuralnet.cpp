@@ -248,9 +248,8 @@ public:
                        ? cpu_get<Precision::F16>() == o.cpu_get<Precision::F16>()
                        : cpu_get<Precision::F32>() == o.cpu_get<Precision::F32>();
         }
-        return precision_ == Precision::F16
-                   ? gpu_get<Precision::F16>() == o.gpu_get<Precision::F16>()
-                   : gpu_get<Precision::F32>() == o.gpu_get<Precision::F32>();
+        // 两个同形视图可能有不同的 GpuTensorT 包装，但共享底层缓冲。
+        return storage_id() == o.storage_id();
     }
 
     // ── valid：存储匹配 precision_ 且非空 ────────────────────────────────
@@ -388,7 +387,6 @@ private:
         t.precision_ = precision_;
         t.rows_ = new_rows;
         t.cols_ = new_cols;
-        t.gpu_data_ = gpu_data_;
         if (device_ == Device::CPU)
         {
             // 复制数据到新形状的 Matrix：按 precision_ 选择正确的 variant 槽位（§6.1）。
@@ -411,7 +409,15 @@ private:
         }
         else
         {
-            t.cpu_data_ = cpu_data_;  // GPU 模式：CPU variant 为空（保持一致）
+            // 后端的 matmul / 下载读取 GpuTensorT 自身的形状。只共享 buffer，
+            // 保留原视图的元数据；同形时仍可直接复用包装。
+            if (rows_ == new_rows && cols_ == new_cols) t.gpu_data_ = gpu_data_;
+            else if (precision_ == Precision::F16)
+                t.gpu_data_ = std::make_shared<GpuTensorF16>(
+                    gpu_tensor<Precision::F16>().with_shape(new_rows, new_cols));
+            else
+                t.gpu_data_ = std::make_shared<GpuTensorF32>(
+                    gpu_tensor<Precision::F32>().with_shape(new_rows, new_cols));
         }
         return t;
     }

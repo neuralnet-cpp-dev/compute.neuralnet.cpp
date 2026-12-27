@@ -47,5 +47,22 @@ int main()
         { ok = false; std::printf("  C[%d]=%f exp %f\n", i, rCm->span().data()[i], expC[i]); }
     if (!ok) { std::printf("FAIL matmul values\n"); return 1; }
     std::printf("GPU matmul PASS (C=[58,64,139,154])\n");
+    // Reshaping shares the buffer, but the backend must consume the new dimensions.
+    for (const auto precision : {Precision::F32, Precision::F16})
+    {
+        auto source = e->from_matrix(mA, precision);
+        if (!source) return 1;
+        auto view = e->reshape(*source, 3, 2);
+        if (!view || view->storage_id() != source->storage_id() || view->same_storage(*source))
+            return 1;
+        auto restored = e->reshape(*view, 2, 3);
+        if (!restored || !restored->same_storage(*source)) return 1;
+        auto product = e->matmul(*source, *view, false, false, precision);
+        if (!product) return 1;
+        auto values = download_vector(*e, *product);
+        if (!values || *values != std::vector<float>{22, 28, 49, 64}) return 1;
+        auto copy = e->to_matrix(*view);
+        if (!copy || copy->rows() != 3 || copy->cols() != 2) return 1;
+    }
     return 0;
 }
