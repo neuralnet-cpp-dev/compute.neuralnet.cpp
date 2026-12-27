@@ -67,6 +67,7 @@
 #include "expr_opt.hpp"   // canonicalize_expr_spec（trace 归因用，与 gen_fused 同源 key）
 #include "expr_graph.hpp" // IR-C 录制图（begin_expr/end_expr 图融合）
 #include "expr_spec.hpp"
+#include "step_trace.hpp"
 
 namespace nn
 {
@@ -378,6 +379,7 @@ public:
     [[nodiscard]] exstl::Result<void> submit_scalar_readback(std::size_t slot, const Tensor& t)
     {
         NN_PROF_OP("submit_scalar_readback");
+        NN_STEP_NOTE("submit_scalar_readback", t, slot);
         EX_TRY(ec, bind_check_({&t}));
         auto s = to_f32(t);
         EX_TRY_CHECK(s);
@@ -414,7 +416,7 @@ public:
         NN_PROF_OP("create_tensor");
         EX_TRY(pc, check_precision_supported(P));
         EX_TRY(shape_ok, check_shape_(rows, cols));
-        return create_tensor_impl(rows, cols, P);
+        return NN_STEP_OUTPUT("create_tensor", create_tensor_impl(rows, cols, P));
     }
     [[nodiscard]] Tensor create_tensor(std::size_t rows, std::size_t cols,
                                        Precision P = Precision::F32)
@@ -434,12 +436,12 @@ public:
         switch (spec.kind)
         {
         case InitSpec::Kind::Uninitialized:
-            return create_tensor_impl(rows, cols, P);
+            return NN_STEP_OUTPUT("create_tensor", create_tensor_impl(rows, cols, P));
         case InitSpec::Kind::Zero:
         {
             // 分配 + 整张清零（GPU 分配未初始化，zero() 是必要写；CPU 分配
             // 已零填充仍走一遍 zero() 统一契约）。
-            EX_TRY(t_r, create_tensor_impl(rows, cols, P));
+            EX_TRY(t_r, NN_STEP_OUTPUT("create_tensor", create_tensor_impl(rows, cols, P)));
             EX_TRY(z, zero(*t_r));
             return std::move(*t_r);
         }
@@ -460,7 +462,7 @@ public:
         NN_PROF_OP("from_matrix");
         // 同上：非存储精度不得作为张量的存储标签（返回 Result，故直接上抛原因）
         EX_TRY(pc, check_precision_supported(P));
-        return from_matrix_impl(m, P);
+        return NN_STEP_OUTPUT("from_matrix", from_matrix_impl(m, P));
     }
     [[nodiscard]] virtual exstl::Result<Matrix> to_matrix(const Tensor& t,
                                                    Precision P = Precision::F32) = 0;
@@ -487,13 +489,17 @@ public:
         // 句柄。optimizer 每 step 会对每个 DSL leaf 反复走此入口（profile 约
         // 3.4 万次/20 steps）；在这里提前返回可跳过下方检查与 virtual dispatch。
         // 域从存储派生（只读、无原子操作）。
-        if (src.valid() && src.precision() == P && src.device_domain_() == domain_) return src;
+        if (src.valid() && src.precision() == P && src.device_domain_() == domain_)
+        {
+            NN_STEP_NOTE("import", src);
+            return src;
+        }
         if (!src.valid()) EX_FAIL("import: invalid tensor");
         const DomainId d = src.device_domain_();
         // 唯一允许的跨域方向：宿主域 → 本引擎（GPU 上载）。CPU 引擎收到 GPU
         // 张量、或 GPU 引擎收到另一个 backend 的张量，一律明确报错。
         if (d != domain_ && d != kHostDomain) EX_FAIL(domain_error_(src, loc));
-        return import_impl(src, P);
+        return NN_STEP_OUTPUT("import", import_impl(src, P), src);
     }
 
     // ══════════════════════════════════════════════════════════════════════
@@ -528,6 +534,7 @@ public:
     template <class T> [[nodiscard]] exstl::Result<void> read(const Tensor& t, std::span<T> dst)
     {
         NN_PROF_OP("read");
+        NN_STEP_NOTE("read", t);
         static_assert(!std::is_const_v<T> && (std::is_same_v<T, Scalar> || std::is_same_v<T, f16>),
                       "read: span 元素类型必须是 nn::Scalar(float) 或 nn::f16（U2 精确匹配）");
         EX_TRY(ec, bind_check_({&t}));
@@ -622,6 +629,7 @@ public:
     [[nodiscard]] exstl::Result<void> write(Tensor& t, std::span<T> src, bool fresh_dst = false)
     {
         NN_PROF_OP("write");
+        NN_STEP_NOTE("write", NN_STEP_WRITE(t), fresh_dst);
         using Elem = std::remove_cv_t<T>;
         static_assert(std::is_same_v<Elem, Scalar> || std::is_same_v<Elem, f16>,
                       "write: span 元素类型必须是 nn::Scalar(float) 或 nn::f16（U2 精确匹配）");
@@ -732,7 +740,7 @@ public:
         NN_PROF_OP("reshape");
         EX_TRY(ec, bind_check_({&t}));
         if (t.rows() * t.cols() != new_rows * new_cols) EX_FAIL("reshape: element count mismatch");
-        return t.reshape(new_rows, new_cols);
+        return NN_STEP_OUTPUT("reshape", t.reshape(new_rows, new_cols), t);
     }
 
     // ── cast 原语（§7.5，唯一"变精度"算子，永远显式）────────────────
@@ -742,7 +750,7 @@ public:
     {
         NN_PROF_OP("cast");
         EX_TRY(ec, bind_check_({&src}));
-        return cast_impl(src, dst);
+        return NN_STEP_OUTPUT("cast", cast_impl(src, dst), src);
     }
 
     // ── cast_into：把 src 按精度转换后写入 **dst 的既有存储**（不替换对象）
@@ -842,7 +850,7 @@ public:
         NN_PROF_OP("clone");
         EX_TRY(ec, bind_check_({&src}));
         // 精度策略（原生 f16 字节拷贝 / 抬 f32 再落回）在引擎的 clone_impl 内。
-        return clone_impl(src);
+        return NN_STEP_OUTPUT("clone", clone_impl(src), src);
     }
 
     // 将 CPU Matrix 数据写入已有 Tensor（CPU 拷贝 / GPU 上传）
@@ -867,6 +875,7 @@ public:
     [[nodiscard]] exstl::Result<void> copy_from(Tensor& dst, const Matrix& src, bool fresh_dst = false)
     {
         NN_PROF_OP("copy_from");
+        NN_STEP_NOTE("copy_from", NN_STEP_WRITE(dst), fresh_dst);
         EX_TRY(ec, bind_check_({&dst}));
         WriteEpochGuard wg{dst};
         if (dst.precision() == Precision::F32) return copy_from_impl(dst, src, fresh_dst);
@@ -883,7 +892,8 @@ public:
     {
         NN_PROF_OP("slice_rows");
         EX_TRY(ec, bind_check_({&src}));
-        return slice_rows_impl(src, start_row, count);
+        return NN_STEP_OUTPUT("slice_rows", slice_rows_impl(src, start_row, count), src, start_row,
+                              count);
     }
 
     // 将 src 的所有行写入 dst 的行 [dst_start_row, dst_start_row + src.rows())。
@@ -894,6 +904,7 @@ public:
                                            const Tensor& src)
     {
         NN_PROF_OP("insert_rows");
+        NN_STEP_NOTE("insert_rows", dst, src, NN_STEP_WRITE(dst), dst_start_row);
         EX_TRY(ec, bind_check_({&dst, &src}));
         WriteEpochGuard wg{dst};
         return insert_rows_impl(dst, dst_start_row, src);
@@ -909,7 +920,7 @@ public:
     {
         NN_PROF_OP("gather_rows");
         EX_TRY(ec, bind_check_({&table, &indices}));
-        return gather_rows_impl(table, indices);
+        return NN_STEP_OUTPUT("gather_rows", gather_rows_impl(table, indices), table, indices);
     }
 
     // scatter_add_rows: 按 indices 把 grad 的行原子累加到 dst 的对应行
@@ -923,6 +934,7 @@ public:
                                                 const Tensor& grad)
     {
         NN_PROF_OP("scatter_add_rows");
+        NN_STEP_NOTE("scatter_add_rows", dst, indices, grad, NN_STEP_WRITE(dst));
         EX_TRY(ec, bind_check_({&dst, &indices, &grad}));
         WriteEpochGuard wg{dst};
         return scatter_add_rows_impl(dst, indices, grad);
@@ -940,7 +952,8 @@ public:
     {
         NN_PROF_OP("rearrange_3d");
         EX_TRY(ec, bind_check_({&x}));
-        return rearrange_3d_impl(x, M, B, N, inverse);
+        return NN_STEP_OUTPUT("rearrange_3d", rearrange_3d_impl(x, M, B, N, inverse), x, M, B, N,
+                              inverse);
     }
 
     // ── 矩阵转置：A (R, C) → out (C, R) ──
@@ -949,7 +962,7 @@ public:
     {
         NN_PROF_OP("transpose");
         EX_TRY(ec, bind_check_({&A}));
-        return transpose_impl(A);
+        return NN_STEP_OUTPUT("transpose", transpose_impl(A), A);
     }
 
     // ── 卷积/池化窗口展开原语（op-level 数据搬运，零算法语义）─────────────
@@ -969,7 +982,8 @@ public:
     {
         NN_PROF_OP("im2col");
         EX_TRY(ec, bind_check_({&x}));
-        return im2col_impl(x, C, H, W, k, stride, pad, OH, OW);
+        return NN_STEP_OUTPUT("im2col", im2col_impl(x, C, H, W, k, stride, pad, OH, OW), x, C, H, W,
+                              k, stride, pad, OH, OW);
     }
 
     // col2im：im2col 的伴随（adjoint / 反向散射）。
@@ -985,7 +999,8 @@ public:
     {
         NN_PROF_OP("col2im");
         EX_TRY(ec, bind_check_({&col}));
-        return col2im_impl(col, C, H, W, k, stride, pad, OH, OW);
+        return NN_STEP_OUTPUT("col2im", col2im_impl(col, C, H, W, k, stride, pad, OH, OW), col, C,
+                              H, W, k, stride, pad, OH, OW);
     }
 
     // ══════════════════════════════════════════════════════════════════════
@@ -1005,9 +1020,14 @@ public:
     {
         NN_PROF_OP("matmul");
         EX_TRY(ec, bind_check_({&A, &B}));
-        if (P != Precision::F32) return matmul_impl(A, B, transA, transB, P);
-        return binary_(A, B, P, [this, transA, transB](const Tensor& a, const Tensor& b)
-                       { return matmul_impl(a, b, transA, transB, Precision::F32); });
+        if (P != Precision::F32)
+            return NN_STEP_OUTPUT("matmul", matmul_impl(A, B, transA, transB, P), A, B, transA,
+                                  transB);
+        return NN_STEP_OUTPUT(
+            "matmul",
+            binary_(A, B, P, [this, transA, transB](const Tensor& a, const Tensor& b)
+                    { return matmul_impl(a, b, transA, transB, Precision::F32); }),
+            A, B, transA, transB);
     }
 
     // 批量矩阵乘法：对每个 batch b 计算 C_b = alpha * op(A_b, B_b)，结果垂直堆叠
@@ -1027,10 +1047,19 @@ public:
     {
         NN_PROF_OP("batched_matmul");
         EX_TRY(ec, bind_check_({&A, &B}));
-        if (P != Precision::F32) return batched_matmul_impl(A, B, batch, transA, transB, alpha, P);
-        return binary_(
-            A, B, P, [this, batch, transA, transB, alpha](const Tensor& a, const Tensor& b)
-            { return batched_matmul_impl(a, b, batch, transA, transB, alpha, Precision::F32); });
+        if (P != Precision::F32)
+            return NN_STEP_OUTPUT("batched_matmul",
+                                  batched_matmul_impl(A, B, batch, transA, transB, alpha, P), A, B,
+                                  batch, transA, transB, alpha);
+        return NN_STEP_OUTPUT(
+            "batched_matmul",
+            binary_(A, B, P,
+                    [this, batch, transA, transB, alpha](const Tensor& a, const Tensor& b)
+                    {
+                        return batched_matmul_impl(a, b, batch, transA, transB, alpha,
+                                                   Precision::F32);
+                    }),
+            A, B, batch, transA, transB, alpha);
     }
 
     // ── matmul + broadcast bias（统一精度处理）────────────────────────────
@@ -1047,11 +1076,15 @@ public:
         if (P != Precision::F32 &&
             (A.precision() != Precision::F32 || B.precision() != Precision::F32 ||
              bias.precision() != Precision::F32))
-            return matmul_with_bias_impl(A, B, bias, transA, transB, P);
+            return NN_STEP_OUTPUT("matmul_with_bias",
+                                  matmul_with_bias_impl(A, B, bias, transA, transB, P), A, B, bias,
+                                  transA, transB);
 
         if (P == Precision::F32 && A.precision() == Precision::F32 &&
             B.precision() == Precision::F32 && bias.precision() == Precision::F32)
-            return matmul_with_bias_impl(A, B, bias, transA, transB, Precision::F32);
+            return NN_STEP_OUTPUT("matmul_with_bias",
+                                  matmul_with_bias_impl(A, B, bias, transA, transB, Precision::F32),
+                                  A, B, bias, transA, transB);
         auto a = to_f32(A);
         EX_TRY_CHECK(a);
         auto b = to_f32(B);
@@ -1060,13 +1093,15 @@ public:
         EX_TRY_CHECK(bi);
         auto r = matmul_with_bias_impl(*a, *b, *bi, transA, transB, Precision::F32);
         EX_TRY_CHECK(r);
-        return to_prec(std::move(*r), P);
+        return NN_STEP_OUTPUT("matmul_with_bias", to_prec(std::move(*r), P), A, B, bias, transA,
+                              transB);
     }
 
     // 梯度累加：dst += src（dst 存储精度不可变，§8.3）
     [[nodiscard]] exstl::Result<void> accumulate(Tensor& dst, const Tensor& src)
     {
         NN_PROF_OP("accumulate");
+        NN_STEP_NOTE("accumulate", dst, src, NN_STEP_WRITE(dst));
         EX_TRY(ec, bind_check_({&dst, &src}));
         WriteEpochGuard wg{dst};
         const bool dbg = prec_env_flag("NN_F16_DEBUG");
@@ -1100,6 +1135,7 @@ public:
     [[nodiscard]] exstl::Result<void> add_inplace(Tensor& A, const Tensor& B)
     {
         NN_PROF_OP("add_inplace");
+        NN_STEP_NOTE("add_inplace", A, B, NN_STEP_WRITE(A));
         EX_TRY(ec, bind_check_({&A, &B}));
         WriteEpochGuard wg{A};
         return add_inplace_impl(A, B);
@@ -1109,6 +1145,7 @@ public:
     [[nodiscard]] exstl::Result<void> scale_inplace(Tensor& A, Scalar s)
     {
         NN_PROF_OP("scale_inplace");
+        NN_STEP_NOTE("scale_inplace", A, NN_STEP_WRITE(A), s);
         EX_TRY(ec, bind_check_({&A}));
         WriteEpochGuard wg{A};
         return scale_inplace_impl(A, s);
@@ -1118,6 +1155,7 @@ public:
     [[nodiscard]] exstl::Result<void> zero(Tensor& A)
     {
         NN_PROF_OP("zero");
+        NN_STEP_NOTE("zero", NN_STEP_WRITE(A));
         EX_TRY(ec, bind_check_({&A}));
         WriteEpochGuard wg{A};
         return zero_impl(A);
@@ -1378,7 +1416,7 @@ public:
     {
         NN_PROF_OP("row_reduce_sum");
         EX_TRY(ec, bind_check_({&A}));
-        return row_reduce_sum_impl(A, P);
+        return NN_STEP_OUTPUT("row_reduce_sum", row_reduce_sum_impl(A, P), A);
     }
 
     // 按列求和：A (rows, cols) → out (1, cols)
@@ -1387,7 +1425,7 @@ public:
     {
         NN_PROF_OP("col_reduce_sum");
         EX_TRY(ec, bind_check_({&A}));
-        return col_reduce_sum_impl(A, P);
+        return NN_STEP_OUTPUT("col_reduce_sum", col_reduce_sum_impl(A, P), A);
     }
 
     // 按列求最大值：A (rows, cols) → out (1, cols)
@@ -1396,7 +1434,7 @@ public:
     {
         NN_PROF_OP("col_reduce_max");
         EX_TRY(ec, bind_check_({&A}));
-        return col_reduce_max_impl(A, P);
+        return NN_STEP_OUTPUT("col_reduce_max", col_reduce_max_impl(A, P), A);
     }
 
     // ── 分组归约（segmented reduce，沿行方向按固定长度分组）───────────────
@@ -1411,14 +1449,14 @@ public:
     {
         NN_PROF_OP("grouped_reduce_sum");
         EX_TRY(ec, bind_check_({&x}));
-        return grouped_reduce_sum_impl(x, G, R, P);
+        return NN_STEP_OUTPUT("grouped_reduce_sum", grouped_reduce_sum_impl(x, G, R, P), x, G, R);
     }
     [[nodiscard]] exstl::Result<Tensor> grouped_reduce_max(const Tensor& x, std::size_t G, std::size_t R,
                                                     Precision P = Precision::F32)
     {
         NN_PROF_OP("grouped_reduce_max");
         EX_TRY(ec, bind_check_({&x}));
-        return grouped_reduce_max_impl(x, G, R, P);
+        return NN_STEP_OUTPUT("grouped_reduce_max", grouped_reduce_max_impl(x, G, R, P), x, G, R);
     }
 
     // ══════════════════════════════════════════════════════════════════════
@@ -1448,7 +1486,8 @@ public:
         // 只发生在引擎 TU——跨 DSO TLS 单副本生效，NVI 不读任何录制状态）。
         // 变体选路 / 边界 cast 归因**只做一次**：整段下沉到引擎的
         // eval_expr_impl（它本来就要算 key/精度签名）——F2 修复。
-        return eval_expr_impl(spec, inputs, rows, cols, P);
+        return NN_STEP_OUTPUT("eval_expr", eval_expr_impl(spec, inputs, rows, cols, P), inputs,
+                              spec, rows, cols);
     }
 
     // ── 归约向量原生形状输出（LayerNorm/RMSNorm 小向量缓存等） ──────────
@@ -1465,7 +1504,9 @@ public:
             EX_FAIL("eval_expr_reduce: 多输出 spec（P2 extras）请走 eval_expr_multi_into");
         // IR-C 录制段拦截在引擎 eval_expr_reduce_impl 顶部（方案 A，同 eval_expr）
         // 变体选路 / 边界 cast 归因整段下沉到引擎的 eval_expr_reduce_impl（F2 修复）
-        return eval_expr_reduce_impl(spec, inputs, rows, cols, P);
+        return NN_STEP_OUTPUT("eval_expr_reduce",
+                              eval_expr_reduce_impl(spec, inputs, rows, cols, P), inputs, spec,
+                              rows, cols);
     }
 
     // ── 归约向量的目标传递版（T1_58 显存修复 #L2）──────────────────────
@@ -1479,6 +1520,7 @@ public:
                                                      Tensor& out)
     {
         NN_PROF_OP("eval_expr_reduce_into");
+        NN_STEP_NOTE("eval_expr_reduce_into", inputs, NN_STEP_WRITE(out), spec, rows, cols);
         EX_TRY(ec, bind_check_(inputs));
         EX_TRY(ec2, bind_check_({&out}));
         if (!spec.extras.empty())
@@ -1499,6 +1541,7 @@ public:
                                               std::size_t rows, std::size_t cols, Tensor& out)
     {
         NN_PROF_OP("eval_expr_into");
+        NN_STEP_NOTE("eval_expr_into", inputs, NN_STEP_WRITE(out), spec, rows, cols);
         EX_TRY(ec, bind_check_(inputs));
         EX_TRY(ec2, bind_check_({&out}));
         if (!spec.extras.empty())
@@ -1530,6 +1573,7 @@ public:
                                                     std::span<Tensor> outs)
     {
         NN_PROF_OP("eval_expr_multi_into");
+        NN_STEP_NOTE("eval_expr_multi_into", inputs, NN_STEP_WRITE(outs), spec, rows, cols);
         EX_TRY(ec, bind_check_(inputs));
         EX_TRY(ec2, bind_check_(outs));
         WriteEpochGuardMulti wgs{outs};   // 写版本：多输出逐个推进

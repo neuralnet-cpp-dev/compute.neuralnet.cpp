@@ -157,12 +157,14 @@ public:
     [[nodiscard]] exstl::Result<void> begin_batch() override
     {
         NN_PROF_OP("begin_batch");
+        NN_STEP_NOTE("begin_batch");
         return backend_->begin_batch();
     }
 
     [[nodiscard]] exstl::Result<void> end_batch() override
     {
         NN_PROF_OP("end_batch");
+        NN_STEP_NOTE("end_batch");
         return backend_->end_batch();
     }
 
@@ -179,6 +181,7 @@ public:
     // AOT 注册表 miss = JIT 现编兜底（须在 scan_exprs 覆盖录制段以预热）。
     [[nodiscard]] exstl::Result<void> begin_expr() override
     {
+        NN_STEP_NOTE("begin_expr");
         auto& owner = fused::recording_graph_owner();
         if (owner) EX_FAIL("begin_expr: 嵌套录制（已有未结束的 begin_expr）");
         owner = std::make_unique<ExprGraph>();
@@ -188,6 +191,7 @@ public:
 
     [[nodiscard]] exstl::Result<void> end_expr() override
     {
+        NN_STEP_NOTE("end_expr");
         auto& owner = fused::recording_graph_owner();
         // 录制图是 thread_local：跨线程 end_expr 看不到别人线程的 begin_expr。
         // 原实现静默 return {} ⇒ 录制图悬挂到下一次 begin_expr 才以"嵌套录制"
@@ -205,6 +209,7 @@ public:
     [[nodiscard]] exstl::Result<void> release_idle_pool_blocks() override
     {
         NN_PROF_OP("release_idle_pool_blocks");
+        NN_STEP_NOTE("release_idle_pool_blocks");
         return backend_->release_idle_pool_blocks();
     }
 
@@ -308,6 +313,7 @@ public:
     [[nodiscard]] exstl::Result<bool> poll_scalar_readback(std::size_t slot, Scalar& out) override
     {
         float v = 0.0f;
+        NN_STEP_NOTE("poll_scalar_readback", slot);
         auto r = backend_->poll_scalar_readback(slot, v);
         EX_TRY_CHECK(r);
         out = static_cast<Scalar>(v);
@@ -322,6 +328,7 @@ public:
     [[nodiscard]] exstl::Result<void> flush_batch() override
     {
         NN_PROF_OP("flush_batch");
+        NN_STEP_NOTE("flush_batch");
         return backend_->flush_batch();
     }
 
@@ -367,6 +374,7 @@ public:
     [[nodiscard]] exstl::Result<Matrix> to_matrix(const Tensor& t, Precision P = Precision::F32) override
     {
         NN_PROF_OP("to_matrix");
+        NN_STEP_NOTE("to_matrix", t);
         if (t.is_cpu())
         {
             if (t.precision() == Precision::F16 && P == Precision::F32)
@@ -457,6 +465,7 @@ public:
     [[nodiscard]] exstl::Result<void> copy_into(Tensor& dst, const Tensor& src) override
     {
         NN_PROF_OP("copy_into");
+        NN_STEP_NOTE("copy_into", src, NN_STEP_WRITE(dst));
         WriteEpochGuard wg{dst};
         if (dst.rows() != src.rows() || dst.cols() != src.cols())
             EX_FAIL("copy_into: shape mismatch");
@@ -477,6 +486,7 @@ public:
     [[nodiscard]] exstl::Result<void> cast_into(const Tensor& src, Tensor& dst) override
     {
         NN_PROF_OP("cast_into");
+        NN_STEP_NOTE("cast_into", src, NN_STEP_WRITE(dst));
         WriteEpochGuard wg{dst};
         if (dst.rows() != src.rows() || dst.cols() != src.cols())
             EX_FAIL("cast_into: shape mismatch");

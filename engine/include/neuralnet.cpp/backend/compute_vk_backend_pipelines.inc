@@ -572,6 +572,7 @@ void ts_dispatch(VkCommandBuffer cmd, const char* label, std::uint32_t gx, std::
         ts_cur_->marks.push_back(TsMark{key, d, ts_cur_->next});
         ++ts_cur_->next;
     }
+    NN_STEP_NOTE("dispatch");
     vkCmdDispatch(cmd, gx, gy, gz);
     if (mark) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, ts_pool_, q + 1);
 }
@@ -597,9 +598,11 @@ void ts_resolve(TsCursor& cur)
             const std::uint64_t t0 = ts[static_cast<std::size_t>(p) * 2];
             const std::uint64_t t1 = ts[static_cast<std::size_t>(p) * 2 + 1];
             if (t1 >= t0)
-                nn::prof::device_add(
-                    m.key, static_cast<std::uint64_t>(static_cast<double>(t1 - t0) * ts_period_ns_),
-                    m.detail);
+            {
+                const auto ns = static_cast<std::uint64_t>(static_cast<double>(t1 - t0) * ts_period_ns_);
+                NN_STEP_NOTE("device_ns", ns);
+                nn::prof::device_add(m.key, ns, m.detail);
+            }
         }
     }
     cur.next = 0;

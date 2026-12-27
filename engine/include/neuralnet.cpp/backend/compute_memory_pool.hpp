@@ -32,6 +32,7 @@
 #include <vector>
 
 #include <exstl/errors.hpp>
+#include "step_trace.hpp"
 
 namespace nn
 {
@@ -113,7 +114,11 @@ private:
         ~Block()
         {
             if (memory != VK_NULL_HANDLE && owning_device != VK_NULL_HANDLE)
+            {
+                if (property_flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+                    NN_STEP_NOTE("device_free", size);
                 vkFreeMemory(owning_device, memory, nullptr);
+            }
         }
 
         Block(const Block&) = delete;
@@ -270,6 +275,7 @@ private:
         block.size = alloc_size;
         block.memory_type_index = memory_type_index;
         block.property_flags = flags;
+        if (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) NN_STEP_NOTE("device_alloc", alloc_size);
         block.free_regions.insert({0, alloc_size});
         return block;
     }

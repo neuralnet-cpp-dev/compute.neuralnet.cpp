@@ -1672,6 +1672,7 @@ template <Precision P> [[nodiscard]] exstl::Result<GpuTensorT<P>> clone_gpu(cons
 
     const std::uint32_t total = rows * wpr;
     const std::uint32_t wg = (total + 255u) / 256u;
+    NN_STEP_NOTE("dispatch");
     vkCmdDispatch(cmd, wg < 1u ? 1u : wg, 1u, 1u);
     record_output_barrier(cmd, gpu_vk_impl(packed));
 
@@ -1768,12 +1769,14 @@ template <Precision P> [[nodiscard]] exstl::Result<GpuTensorT<P>> clone_gpu(cons
     {
         // 单维 grid.x = ceil(M/qgemv_rows)；qgemv_rows 见上面的布局契约注释
         const std::uint32_t gw = (M + qgemv_rows - 1u) / qgemv_rows;
+        NN_STEP_NOTE("dispatch");
         vkCmdDispatch(cmd, gw < 1u ? 1u : gw, 1u, 1u);
     }
     else
     {
         const std::uint32_t gx = (N + 63u) / 64u; // x ↔ 输出列（N）
         const std::uint32_t gy = (M + 63u) / 64u; // y ↔ 输出行（M）
+        NN_STEP_NOTE("dispatch");
         vkCmdDispatch(cmd, gx < 1u ? 1u : gx, gy < 1u ? 1u : gy, 1u);
     }
     record_output_barrier(cmd, gpu_vk_impl(c));
@@ -1829,6 +1832,7 @@ template <Precision P> [[nodiscard]] exstl::Result<GpuTensorT<P>> clone_gpu(cons
 
     const std::uint64_t total = static_cast<std::uint64_t>(rows) * wpr;
     const std::uint32_t gw = static_cast<std::uint32_t>((total + 255u) / 256u);
+    NN_STEP_NOTE("dispatch");
     vkCmdDispatch(cmd, gw < 1u ? 1u : gw, 1u, 1u);
     record_output_barrier(cmd, gpu_vk_impl(p));
 
@@ -1875,6 +1879,7 @@ template <Precision P> [[nodiscard]] exstl::Result<GpuTensorT<P>> clone_gpu(cons
 
     const std::uint64_t total = static_cast<std::uint64_t>(rows) * cols;
     const std::uint32_t gw = static_cast<std::uint32_t>((total + 255u) / 256u);
+    NN_STEP_NOTE("dispatch");
     vkCmdDispatch(cmd, gw < 1u ? 1u : gw, 1u, 1u);
     record_output_barrier(cmd, gpu_vk_impl(x));
 
@@ -1937,6 +1942,7 @@ template <Precision P> [[nodiscard]] exstl::Result<GpuTensorT<P>> clone_gpu(cons
     // 分块内核（16×16 线程 / 64×64 tile）：2D 网格 = (ceil(N/BN), ceil(M/BM))
     const std::uint32_t gx = (N + 63u) / 64u;
     const std::uint32_t gy = (M + 63u) / 64u;
+    NN_STEP_NOTE("dispatch");
     vkCmdDispatch(cmd, gx < 1u ? 1u : gx, gy < 1u ? 1u : gy, 1u);
     record_output_barrier(cmd, gpu_vk_impl(y));
 
@@ -1998,6 +2004,7 @@ template <Precision P> [[nodiscard]] exstl::Result<GpuTensorT<P>> clone_gpu(cons
 
     const std::uint64_t total_words = static_cast<std::uint64_t>(rows) * wpr;
     const std::uint32_t gw = static_cast<std::uint32_t>((total_words + 255u) / 256u);
+    NN_STEP_NOTE("dispatch");
     vkCmdDispatch(cmd, gw < 1u ? 1u : gw, 1u, 1u);
     record_output_barrier(cmd, gpu_vk_impl(param));
     record_output_barrier(cmd, gpu_vk_impl(m_packed));

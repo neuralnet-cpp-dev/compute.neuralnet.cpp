@@ -104,6 +104,19 @@ NN_VULKAN_DEVICE=850M ctest --test-dir build -j1   # 10/10 全绿（GPU 测试�
    事实源）不再需要构建期登记；GPU 首次执行时由运行期 JIT 现编并写 `.nnk`，
    `model_warmup()` 可预热。链定义改动无需同步任何注册表。
 
+## 训练步操作清单（可选）
+
+用 `-DNN_ENABLE_PROBES=ON -DNN_BUILD_TESTS=ON` 构建，运行
+`ctest --test-dir build -R step_trace --output-on-failure`。CPU 用例验证复制式 reshape，
+Vulkan 用例验证视图共享、原地写入与派发。关闭探针后不生成这两个目标。
+
+探针构建下同时设置 `NN_STEP_TRACE=1` 和 `NN_PROFILE_TRACE=step.json`，
+消费方在操作结束后调用 `nn::prof::dump(stderr)`。Chrome trace 的 `nn.step` 类别
+附带形状、存储标记、输入视图、收缩维度和运行时标量位型。仅短窗口排障时启用。
+原始标记只在同一进程、同一存储生存期内有效，原始时间线留在本地。分析时应按分配
+顺序重新编号，区分别名和地址复用。设备时间以 fence 回收时的查询结果为准。
+这些记录只供分析，没有重放能力。CPU 的模板求值不会产生完整的 Vulkan 操作序列。
+
 ## 待办（后续）
 
 1. **GPU .so 的 lgpl_verify 扩展**：当前只验 `libnn-cpu.so`（patched matmul → hash 变化）；

@@ -54,6 +54,10 @@ find_package(Threads REQUIRED)
 #   否则与 GPU kernel（glslc 默认 FMA 收缩）累加路径不同 → scan_bitwise_test
 #   等逐位测试 1-2 ULP 漂移（实测：裸 -O3 下 57/61 用例位型不同）。
 # MSVC 对应 /O2 /fp:precise（/fp:fast 禁用 NaN 语义，同铁律 8）。
+option(NN_ENABLE_PROBES "Compile diagnostic probes in engines and consumers" OFF)
+if(NN_ENABLE_PROBES)
+    add_compile_definitions(NN_ENABLE_PROBES=1)
+endif()
 option(NN_ENABLE_NATIVE "Enable -march=native (max perf, non-portable binary)" ON)
 if(MSVC)
     set(NN_RELEASE_FLAGS /O2 /fp:precise)
@@ -329,6 +333,21 @@ target_link_libraries(expr_graph_test PRIVATE nn_cpu)
 
 nn_add_engine_test(expr_cpu_reduce_test tests/expr_cpu_reduce_test.cpp)
 target_link_libraries(expr_cpu_reduce_test PRIVATE nn_cpu)
+
+if(NN_ENABLE_PROBES)
+    foreach(backend IN ITEMS cpu gpu)
+        if(TARGET nn_${backend})
+            set(test_name step_trace_${backend}_test)
+            nn_add_engine_test(${test_name} tests/step_trace_test.cpp)
+            target_link_libraries(${test_name} PRIVATE nn_${backend})
+            if(backend STREQUAL "gpu")
+                target_compile_definitions(${test_name} PRIVATE NN_TEST_GPU=1)
+            endif()
+            set_tests_properties(${test_name} PROPERTIES ENVIRONMENT
+                "NN_STEP_TRACE=1;NN_PROFILE_TRACE=${test_name}.json")
+        endif()
+    endforeach()
+endif()
 
 # ── 线程池任务异常闸门（审查报告-2026-11-09 #C1）────────────────────────
 # 任务体抛异常只在异常构建下可复现：目录级 -fno-exceptions 下 bad_alloc 直接

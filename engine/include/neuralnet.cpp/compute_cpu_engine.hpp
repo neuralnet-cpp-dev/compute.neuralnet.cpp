@@ -64,11 +64,13 @@ public:
     // 复合 spec 命中 AOT 注册表（注册表两端一致）。
     [[nodiscard]] exstl::Result<void> begin_expr() override
     {
+        NN_STEP_NOTE("begin_expr");
         return {};
     }
 
     [[nodiscard]] exstl::Result<void> end_expr() override
     {
+        NN_STEP_NOTE("end_expr");
         return {};
     }
 
@@ -114,6 +116,7 @@ public:
     [[nodiscard]] exstl::Result<Matrix> to_matrix(const Tensor& t, Precision P = Precision::F32) override
     {
         NN_PROF_OP("to_matrix");
+        NN_STEP_NOTE("to_matrix", t);
         if (!t.is_cpu()) EX_FAIL("to_matrix: tensor is not CPU");
         if (P == Precision::F16)
         {
@@ -195,6 +198,7 @@ public:
     [[nodiscard]] exstl::Result<void> copy_into(Tensor& dst, const Tensor& src) override
     {
         NN_PROF_OP("copy_into");
+        NN_STEP_NOTE("copy_into", src, NN_STEP_WRITE(dst));
         WriteEpochGuard wg{dst};
         if (!dst.is_cpu() || !src.is_cpu())
             EX_FAIL("copy_into: CPU engine only supports CPU tensors");
@@ -221,6 +225,7 @@ public:
     [[nodiscard]] exstl::Result<void> cast_into(const Tensor& src, Tensor& dst) override
     {
         NN_PROF_OP("cast_into");
+        NN_STEP_NOTE("cast_into", src, NN_STEP_WRITE(dst));
         WriteEpochGuard wg{dst};
         if (!dst.is_cpu() || !src.is_cpu())
             EX_FAIL("cast_into: CPU engine only supports CPU tensors");
