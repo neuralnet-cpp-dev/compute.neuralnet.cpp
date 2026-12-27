@@ -20,6 +20,7 @@
 
 #include <cmath>
 #include <chrono>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -82,6 +83,74 @@ template <typename T> T parse_num_or_die(const char* s, const char* opt)
         std::exit(1);
     }
     return *v;
+}
+
+// 32/33 覆盖窄共享边界，64/128 覆盖共享与全局 scratch 的切换。
+// Windows 上也要求同设备重复运行逐位一致；跨设备保留原有容差。
+static int check_scan_width(ComputeEngine& cpu, ComputeEngine& gpu, std::size_t dk)
+{
+    constexpr std::size_t B = 2, H = 2, seq = 4;
+    const auto rows = B * H * dk;
+    std::mt19937 rng(777);
+    std::normal_distribution<Scalar> dist(0.f, 0.5f);
+    auto random_matrix = [&](std::size_t n)
+    {
+        Matrix m(n, seq);
+        for (auto& v : m.span())
+            v = dist(rng);
+        return m;
+    };
+    const auto k = random_matrix(rows), v = random_matrix(rows);
+    const auto p = random_matrix(rows), r = random_matrix(rows);
+    const auto d = random_matrix(rows * dk), x = random_matrix(rows), y = random_matrix(rows);
+    auto prefix = [&](ComputeEngine& e) -> exstl::Result<Matrix>
+    {
+        EX_TRY(kt, e.from_matrix(k));
+        EX_TRY(vt, e.from_matrix(v));
+        EX_TRY(pt, e.from_matrix(p));
+        EX_TRY(rt, e.from_matrix(r));
+        EX_TRY(a0, e.from_matrix(Matrix(H * dk, dk)));
+        EX_TRY(b0, e.from_matrix(Matrix(H * dk, dk)));
+        EX_TRY(bd, e.from_matrix(Matrix(1, B * seq)));
+        EX_TRY(out,
+               e.scan_prefix_outer(*kt, *vt, *pt, *rt, *a0, *b0, false, dk, H, true, *bd, false));
+        return e.to_matrix(*out);
+    };
+    auto suffix = [&](ComputeEngine& e) -> exstl::Result<Matrix>
+    {
+        EX_TRY(dt, e.from_matrix(d));
+        EX_TRY(xt, e.from_matrix(x));
+        EX_TRY(yt, e.from_matrix(y));
+        EX_TRY(bd, e.from_matrix(Matrix(1, B * seq)));
+        EX_TRY(out, e.scan_suffix_outer(*dt, *xt, *yt, dk, H, true, *bd, false));
+        return e.to_matrix(*out);
+    };
+    auto check = [&](const char* op, const auto& run)
+    {
+        auto ref = run(cpu), first = run(gpu), repeat = run(gpu);
+        for (const auto* result : {&ref, &first, &repeat})
+        {
+            if (!*result)
+            {
+                std::cerr << "[FAIL] " << op << "(dk=" << dk << ") " << result->error().message
+                          << "\n";
+                return 1;
+            }
+            if (result->value().rows() != ref->rows() || result->value().cols() != ref->cols())
+                return 1;
+            for (float value : result->value().span())
+                if (!std::isfinite(value)) return 1;
+        }
+        const auto err = max_abs_diff(*ref, *first);
+        const auto bytes = first->span().size_bytes();
+        const bool identical = std::memcmp(first->span().data(), repeat->span().data(), bytes) == 0;
+        const bool pass = err < 2e-3f && identical;
+        std::cout << (pass ? "  [PASS] " : "  [FAIL] ") << op << "(dk=" << dk
+                  << ") err=" << std::scientific << err << " repeat=" << identical << "\n";
+        return pass ? 0 : 1;
+    };
+    const int prefix_failures = check("prefix_outer", prefix);
+    return prefix_failures + check("suffix_outer", suffix);
 }
 
 int main(int argc, char* argv[])
@@ -737,106 +806,8 @@ int main(int argc, char* argv[])
         }
     }
 
-    // ── RLA 扫描原语 CPU vs GPU（含通用 d_k>64 路径）──────────────────
-    // dk=128 时 GPU 走 scan_*_gen（状态驻全局 scratch）。断言与 CPU 一致。
-    {
-        std::cout << "\n════════════════════════════════════════════\n";
-        std::cout << "  RLA 扫描原语 (scan_prefix/suffix_outer) CPU vs GPU\n";
-        std::cout << "════════════════════════════════════════════\n";
-        const std::size_t B = 2, H = 2, dk = 128, seq = 4;  // dk>64 → 通用路径
-        const std::size_t rows = B * H * dk;
-        const std::size_t BH = rows / dk;  // == B*H
-
-        std::mt19937 rng(777);
-        std::normal_distribution<Scalar> cop(0.0f, 0.5f);
-        auto fill = [&](Matrix& m)
-        {
-            for (auto& v : m.span())
-                v = cop(rng);
-        };
-        Matrix Kv(rows, seq), Vv(rows, seq), Pv(rows, seq), Rv(rows, seq);
-        Matrix Dm(BH * dk * dk, seq), Xs(rows, seq), Ys(rows, seq);
-        Matrix A0v(H * dk, dk), B0v(H * dk, dk), bnd(1, B * seq);
-        fill(Kv);
-        fill(Vv);
-        fill(Pv);
-        fill(Rv);
-        fill(Dm);
-        fill(Xs);
-        fill(Ys);
-        (void)A0v;
-        (void)B0v;
-        (void)bnd;
-
-        auto run_prefix = [&](ComputeEngine& e, const Matrix& Ki, const Matrix& Vi,
-                              const Matrix& Pi, const Matrix& Ri) -> exstl::Result<Matrix>
-        {
-            EX_TRY(k, e.from_matrix(Ki));
-            EX_TRY(v, e.from_matrix(Vi));
-            EX_TRY(p, e.from_matrix(Pi));
-            EX_TRY(r, e.from_matrix(Ri));
-            auto a0 = e.from_matrix(A0v);
-            const auto& a0r = *a0;
-            auto b0 = e.from_matrix(B0v);
-            const auto& b0r = *b0;
-            auto bd = e.from_matrix(bnd);
-            const auto& bdr = *bd;
-            auto out = e.scan_prefix_outer(*k, *v, *p, *r, a0r, b0r, false, dk, H, /*causal=*/true,
-                                           bdr, false);
-            EX_TRY_CHECK(out);
-            return e.to_matrix(*out);
-        };
-        auto run_suffix = [&](ComputeEngine& e, const Matrix& Di, const Matrix& Xi,
-                              const Matrix& Yi) -> exstl::Result<Matrix>
-        {
-            EX_TRY(d, e.from_matrix(Di));
-            EX_TRY(x, e.from_matrix(Xi));
-            EX_TRY(y, e.from_matrix(Yi));
-            auto bd = e.from_matrix(bnd);
-            const auto& bdr = *bd;
-            auto out = e.scan_suffix_outer(*d, *x, *y, dk, H, /*causal=*/true, bdr, false);
-            EX_TRY_CHECK(out);
-            return e.to_matrix(*out);
-        };
-
-        auto cpu_p = run_prefix(*cpu_engine, Kv, Vv, Pv, Rv);
-        auto gpu_p = run_prefix(*gpu_engine, Kv, Vv, Pv, Rv);
-        if (!cpu_p || !gpu_p)
-        {
-            std::cout << "  [FAIL] scan_prefix_outer 失败\n";
-            if (!cpu_p) std::cout << "    cpu: " << cpu_p.error().message << "\n";
-            if (!gpu_p) std::cout << "    gpu: " << gpu_p.error().message << "\n";
-            ++failures;
-        }
-        else
-        {
-            Scalar err = max_abs_diff(*cpu_p, *gpu_p);
-            bool pass = err < 2e-3f;
-            std::cout << "  " << (pass ? "[PASS]" : "[FAIL]")
-                      << " prefix_outer(dk=128) err=" << std::scientific << std::setprecision(2)
-                      << err << "\n";
-            if (!pass) ++failures;
-        }
-
-        auto cpu_s = run_suffix(*cpu_engine, Dm, Xs, Ys);
-        auto gpu_s = run_suffix(*gpu_engine, Dm, Xs, Ys);
-        if (!cpu_s || !gpu_s)
-        {
-            std::cout << "  [FAIL] scan_suffix_outer 失败\n";
-            if (!cpu_s) std::cout << "    cpu: " << cpu_s.error().message << "\n";
-            if (!gpu_s) std::cout << "    gpu: " << gpu_s.error().message << "\n";
-            ++failures;
-        }
-        else
-        {
-            Scalar err = max_abs_diff(*cpu_s, *gpu_s);
-            bool pass = err < 2e-3f;
-            std::cout << "  " << (pass ? "[PASS]" : "[FAIL]")
-                      << " suffix_outer(dk=128) err=" << std::scientific << std::setprecision(2)
-                      << err << "\n";
-            if (!pass) ++failures;
-        }
-    }
+    for (const auto dk : {32u, 33u, 64u, 128u})
+        failures += check_scan_width(*cpu_engine, *gpu_engine, dk);
 
     std::cout << "\n========================================\n";
     std::cout << "  测试完成";

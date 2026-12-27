@@ -21,25 +21,17 @@
 {
     if (!initialized_) EX_FAIL("GPU backend not initialized");
     if (dk == 0u || heads == 0u) EX_FAIL("scan_prefix_outer_gpu: dk/heads must be > 0");
-    const bool generic = dk > 64u; // 通用路径（状态驻全局 scratch，无 dk 上限）
-    if (f16_io && !has_scan_f16_pipelines())
-        EX_FAIL("scan_prefix_outer_gpu: f16 pipelines not available");
-    // P4-2b：dk ≤ 32 时优先走窄共享变体（占用率高 6× ⇒ 32 个 WG 只排 ~1 个
-    // 波次）；变体不可用（老 SPIR-V / 裁剪构建）→ 回落宽变体，数值逐位相同。
-    const bool narrow = !generic && dk <= 32u;
-    const VulkanPipeline& pipe =
-        generic ? (f16_io ? pipelines_.get(PipelineId::scan_prefix_outer_gen_f16)
-                          : pipelines_.get(PipelineId::scan_prefix_outer_gen))
-                : (f16_io ? (narrow && has(PipelineId::scan_prefix_outer_d32_f16)
-                                 ? pipelines_.get(PipelineId::scan_prefix_outer_d32_f16)
-                                 : pipelines_.get(PipelineId::scan_prefix_outer_f16))
-                          : (narrow && has(PipelineId::scan_prefix_outer_d32)
-                                 ? pipelines_.get(PipelineId::scan_prefix_outer_d32)
-                                 : pipelines_.get(PipelineId::scan_prefix_outer)));
-    if (!generic && !has(PipelineId::scan_prefix_outer))
-        EX_FAIL("scan_prefix_outer_gpu: pipeline not available");
-    if (generic && !has(PipelineId::scan_prefix_outer_gen))
-        EX_FAIL("scan_prefix_outer_gpu: generic pipeline not available");
+    // 窄共享优先，缺失时尝试宽共享。两者均不可用时使用原有全局 scratch。
+    const auto narrow = f16_io ? PipelineId::scan_prefix_outer_d32_f16
+                               : PipelineId::scan_prefix_outer_d32;
+    const auto wide = f16_io ? PipelineId::scan_prefix_outer_f16 : PipelineId::scan_prefix_outer;
+    const auto shared = dk <= 32u && has(narrow) ? narrow : wide;
+    const auto scratch = f16_io ? PipelineId::scan_prefix_outer_gen_f16
+                                : PipelineId::scan_prefix_outer_gen;
+    const bool generic = dk > 64u || !has(shared);
+    const auto selected = generic ? scratch : shared;
+    if (!has(selected)) EX_FAIL("scan_prefix_outer_gpu: pipeline not available");
+    const VulkanPipeline& pipe = pipelines_.get(selected);
     const auto rows = static_cast<uint32_t>(K.rows());
     if (rows % (dk * heads) != 0) EX_FAIL("scan_prefix_outer_gpu: rows not divisible by H*dk");
     if (V.rows() != rows || V.cols() != K.cols() || P.rows() != rows || P.cols() != K.cols() ||
@@ -76,7 +68,7 @@
     std::memcpy(pc.data(), &push, sizeof(push));
     if (generic)
     {
-        // 通用 d_k > 64：状态驻全局 scratch（B*H*2*dk²），共享内存 O(1)，
+        // 通用路径：状态驻全局 scratch（B*H*2*dk²），共享内存 O(1)，
         // 对任意 dk 安全。GpuTensor 析构走 pending_destroys 延迟归还，
         // batch 录制期被引用（descriptor set）也不会过早释放。
         auto St_res =
@@ -104,21 +96,14 @@
 {
     if (!initialized_) EX_FAIL("GPU backend not initialized");
     if (dk == 0u || heads == 0u) EX_FAIL("scan_suffix_outer_gpu: dk/heads must be > 0");
-    const bool generic = dk > 64u; // 通用路径（状态驻全局 scratch，无 dk 上限）
-    if (f16_io && !has_scan_f16_pipelines())
-        EX_FAIL("scan_suffix_outer_gpu: f16 pipelines not available");
-    // 注意：**后缀扫描刻意不走窄共享变体**——实测它对 suffix 有害（D 的
-    // dk²×seq 列式散布读使其为流量/争用受限：窄变体把每 SM 的驻留 WG 从 3
-    // 提到 15，dk=32/BH=32 下 7.9 → 16.2 ms），故只给 scan_prefix 加变体。
-    const VulkanPipeline& pipe =
-        generic ? (f16_io ? pipelines_.get(PipelineId::scan_suffix_outer_gen_f16)
-                          : pipelines_.get(PipelineId::scan_suffix_outer_gen))
-                : (f16_io ? pipelines_.get(PipelineId::scan_suffix_outer_f16)
-                          : pipelines_.get(PipelineId::scan_suffix_outer));
-    if (!generic && !has(PipelineId::scan_suffix_outer))
-        EX_FAIL("scan_suffix_outer_gpu: pipeline not available");
-    if (generic && !has(PipelineId::scan_suffix_outer_gen))
-        EX_FAIL("scan_suffix_outer_gpu: generic pipeline not available");
+    // 后缀扫描保留单一共享变体，缺少该精度的共享实现时改用全局 scratch。
+    const auto shared = f16_io ? PipelineId::scan_suffix_outer_f16 : PipelineId::scan_suffix_outer;
+    const auto scratch = f16_io ? PipelineId::scan_suffix_outer_gen_f16
+                                : PipelineId::scan_suffix_outer_gen;
+    const bool generic = dk > 64u || !has(shared);
+    const auto selected = generic ? scratch : shared;
+    if (!has(selected)) EX_FAIL("scan_suffix_outer_gpu: pipeline not available");
+    const VulkanPipeline& pipe = pipelines_.get(selected);
     const auto rows = static_cast<uint32_t>(X.rows());
     if (rows % (dk * heads) != 0) EX_FAIL("scan_suffix_outer_gpu: X rows not divisible by H*dk");
     if (D.rows() != rows * dk || D.cols() != X.cols() || Y.rows() != rows || Y.cols() != X.cols())

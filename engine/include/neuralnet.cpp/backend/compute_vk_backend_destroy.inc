@@ -485,12 +485,10 @@ void retire_reduce_partial_()
 [[nodiscard]] bool has(PipelineId id) const noexcept
 { return pipelines_.has(id); }
 
-// 扫描族 f16 变体的整体可用性：四条路径齐备才算接通（缺任一 → 调用方
-// 回退边界 cast，避免"部分直读、部分 cast"的混合语义）。
+// 通用变体覆盖所有 dk；两者都在时整族可以直读 f16。共享变体只用于加速。
 [[nodiscard]] bool has_scan_f16_pipelines() const noexcept
 {
-    return has(PipelineId::scan_prefix_outer_f16) && has(PipelineId::scan_suffix_outer_f16) &&
-           has(PipelineId::scan_prefix_outer_gen_f16) && has(PipelineId::scan_suffix_outer_gen_f16);
+    return has(PipelineId::scan_prefix_outer_gen_f16) && has(PipelineId::scan_suffix_outer_gen_f16);
 }
 
 // ── f16 硬件能力查询（§7.1）────────────────────────────────────

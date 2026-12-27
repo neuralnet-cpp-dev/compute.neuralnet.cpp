@@ -119,6 +119,7 @@ struct PipelineSpec
     std::uint32_t bindings;                // storage buffer 绑定数
     std::uint32_t push_constant_bytes;     // push constant 范围
     PipelineRequirement requirement;
+    std::uint32_t shared_bytes = 0; // 声明时先检查工作组共享内存上限
 };
 
 class PipelineCatalog
@@ -130,8 +131,11 @@ public:
     //   · 创建失败 → 跳过（该变体不可用，由上层回退）。
     void create_all(VkDevice device, const VulkanDevice& caps, std::span<const PipelineSpec> specs)
     {
+        VkPhysicalDeviceProperties properties{};
+        vkGetPhysicalDeviceProperties(caps.physical_device(), &properties);
         for (const auto& spec : specs)
         {
+            if (spec.shared_bytes > properties.limits.maxComputeSharedMemorySize) continue;
             if (!supports(caps, spec.requirement)) continue;
             const auto& code = spec.spirv();
             if (code.empty()) continue;

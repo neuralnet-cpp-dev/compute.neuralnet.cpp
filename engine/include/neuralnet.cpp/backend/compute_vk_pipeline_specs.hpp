@@ -20,6 +20,11 @@ namespace nn
 inline std::span<const PipelineSpec> GpuBackend::pipeline_specs()
 {
     using R = PipelineRequirement;
+    // scan_prefix_outer.comp 的 2 个带 padding 的矩阵、6 个向量与 reset 标志。
+    // f16 仅改变外部存储，两种精度在工作组内都用 float。
+    constexpr auto prefix_bytes = [](std::uint32_t width)
+    { return (2u * width * (width + 1u) + 6u * width + 1u) * 4u; };
+    constexpr auto suffix_bytes = (64u * 65u + 2u * 64u) * 4u;
     static constexpr PipelineSpec kSpecs[] = {
         // ── 矩阵乘法族 ─────────────────────────────────────────────────
         {PipelineId::matmul, "matmul", get_matmul_spirv, 3, 5 * sizeof(std::uint32_t), R::always},
@@ -90,13 +95,14 @@ inline std::span<const PipelineSpec> GpuBackend::pipeline_specs()
         // ── RLA 扫描原语（手写原语，不进 AOT 融合注册表）────────────────
         // 前缀扫描：8 绑定 / 7 个参数（含 St scratch）
         {PipelineId::scan_prefix_outer, "scan_prefix_outer", get_scan_prefix_outer_spirv, 8,
-         7 * sizeof(std::uint32_t), R::always},
+         7 * sizeof(std::uint32_t), R::always, prefix_bytes(64)},
         // P4-2b 窄共享变体（dk ≤ 32；同布局）
         {PipelineId::scan_prefix_outer_d32, "scan_prefix_outer_d32",
-         get_scan_prefix_outer_d32_spirv, 8, 7 * sizeof(std::uint32_t), R::always},
+         get_scan_prefix_outer_d32_spirv, 8, 7 * sizeof(std::uint32_t), R::always,
+         prefix_bytes(32)},
         // 后缀扫描：5 绑定 / 6 个参数
         {PipelineId::scan_suffix_outer, "scan_suffix_outer", get_scan_suffix_outer_spirv, 5,
-         6 * sizeof(std::uint32_t), R::always},
+         6 * sizeof(std::uint32_t), R::always, suffix_bytes},
         // 通用 d_k（>64）：状态驻全局 scratch，多一档绑定
         {PipelineId::scan_prefix_outer_gen, "scan_prefix_outer_gen",
          get_scan_prefix_outer_gen_spirv, 9, 7 * sizeof(std::uint32_t), R::always},
@@ -106,11 +112,14 @@ inline std::span<const PipelineSpec> GpuBackend::pipeline_specs()
          R::always},
         // f16 扫描变体（输入输出均 half；St scratch 仍 f32）
         {PipelineId::scan_prefix_outer_f16, "scan_prefix_outer_f16",
-         get_scan_prefix_outer_f16_spirv, 8, 7 * sizeof(std::uint32_t), R::needs_16bit_storage},
+         get_scan_prefix_outer_f16_spirv, 8, 7 * sizeof(std::uint32_t), R::needs_16bit_storage,
+         prefix_bytes(64)},
         {PipelineId::scan_prefix_outer_d32_f16, "scan_prefix_outer_d32_f16",
-         get_scan_prefix_outer_d32_f16_spirv, 8, 7 * sizeof(std::uint32_t), R::needs_16bit_storage},
+         get_scan_prefix_outer_d32_f16_spirv, 8, 7 * sizeof(std::uint32_t), R::needs_16bit_storage,
+         prefix_bytes(32)},
         {PipelineId::scan_suffix_outer_f16, "scan_suffix_outer_f16",
-         get_scan_suffix_outer_f16_spirv, 5, 6 * sizeof(std::uint32_t), R::needs_16bit_storage},
+         get_scan_suffix_outer_f16_spirv, 5, 6 * sizeof(std::uint32_t), R::needs_16bit_storage,
+         suffix_bytes},
         {PipelineId::scan_prefix_outer_gen_f16, "scan_prefix_outer_gen_f16",
          get_scan_prefix_outer_gen_f16_spirv, 9, 7 * sizeof(std::uint32_t), R::needs_16bit_storage},
         {PipelineId::scan_suffix_outer_gen_f16, "scan_suffix_outer_gen_f16",
