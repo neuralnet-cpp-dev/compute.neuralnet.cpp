@@ -284,6 +284,7 @@ if(TARGET nn_gpu)
     set_target_properties(gpu_consumer_test PROPERTIES
         BUILD_RPATH ${CMAKE_CURRENT_BINARY_DIR})
     add_test(NAME gpu_consumer_test COMMAND gpu_consumer_test)
+    set_tests_properties(gpu_consumer_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 if(TARGET nn_kernelgen)

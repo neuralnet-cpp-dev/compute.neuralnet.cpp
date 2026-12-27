@@ -1099,7 +1099,7 @@ void test_plan_cache_runtime_values()
                              nn::expr::matmul_op(),
                              nn::expr::input(2),
                              {}});
-        g->add_node(sa, std::vector<nn::Tensor>{A0, B0, bias}, M, N, false);
+        CHECK(g->add_node(sa, std::vector<nn::Tensor>{A0, B0, bias}, M, N, false) == 0, "node0 index");
 
         nn::Tensor x = make_tensor(eng, cs.row_mod, N, 0.0f, 1.0f);  // RowMod 要求输入 (param, cols)
         nn::ExprSpec sb;
@@ -1114,7 +1114,7 @@ void test_plan_cache_runtime_values()
                              nn::expr::input(0),
                              nn::expr::cst(0),
                              {}});
-        g->add_node(sb, std::vector<nn::Tensor>{x}, M, N, false);
+        CHECK(g->add_node(sb, std::vector<nn::Tensor>{x}, M, N, false) == 1, "node1 index");
         return g;
     };
 

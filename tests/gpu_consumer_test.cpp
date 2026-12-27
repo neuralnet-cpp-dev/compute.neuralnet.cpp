@@ -14,10 +14,10 @@ int main()
     auto e = create_gpu_engine(nullptr);
     if (!e)
     {
-        // 无可用 Vulkan 设备：非致命，打印说明后以 0 退出（跳过，不判失败）
+        // 无可用 Vulkan 设备：退出 77，由 CTest 记录为跳过。
         std::printf("SKIP: create_gpu_engine 返回 nullptr：%s\n",
                     last_error() ? last_error() : "(无错误信息)");
-        return 0;
+        return 77;
     }
     std::printf("gpu engine: %s\n", e->describe().text().c_str());
 
@@ -32,9 +32,11 @@ int main()
     Tensor A = *rA, B = *rB;
     std::printf("A: valid=%d gpu=%d prec=%d shape=%zux%zu\n", A.valid(), A.is_gpu(),
                 (int)A.precision(), A.rows(), A.cols());
-    e->begin_batch();
+    auto begin = e->begin_batch();
+    if (!begin) { std::printf("FAIL begin_batch: %s\n", begin.error().message.c_str()); return 1; }
     auto rC = e->matmul(A, B, false, false, Precision::F32);
-    e->end_batch();
+    auto end = e->end_batch();
+    if (!end) { std::printf("FAIL end_batch: %s\n", end.error().message.c_str()); return 1; }
     if (!rC.has_value()) { std::printf("FAIL matmul: %s\n", rC.error().message.c_str()); return 1; }
     auto rCm = e->to_matrix(*rC);
     if (!rCm.has_value()) { std::printf("FAIL to_matrix: %s\n", last_error()); return 1; }
