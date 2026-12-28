@@ -29,6 +29,7 @@
 // ───────────────────────────────────────────────────────────────────────────
 
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -234,7 +235,7 @@ int run_independent(nn::ComputeEngine& cpu, nn::ComputeEngine& gpu)
 // ── 用例 3：S5 matmul 链（matmul+bias → relu）──────────────────────────
 int run_matmul_chain(nn::ComputeEngine& cpu, nn::ComputeEngine& gpu)
 {
-    const std::size_t M = 3, K = 4, N = 2;
+    const std::size_t M = 7, K = 67, N = 19;
     std::mt19937 rng(31);
     const nn::Tensor a0 = make_cpu_tensor(cpu, M, K, rng);
     const nn::Tensor b0 = make_cpu_tensor(cpu, K, N, rng);
@@ -258,18 +259,38 @@ int run_matmul_chain(nn::ComputeEngine& cpu, nn::ComputeEngine& gpu)
     if (!g2) return 1;
 
     const Scalar err = max_abs_diff(matrix_of(*c2), matrix_of(*g2));
+    auto direct = nn::test_fuse::mm_a(gpu, a0g, b0g, biasg, M, N);
+    if (!direct) return 1;
+    auto expected = nn::test_fuse::mm_b(gpu, *direct, M, N);
+    if (!expected) return 1;
+    const auto saved_ref = matrix_of(*direct);
+    const auto result_ref = matrix_of(*expected);
     // Prime the ordinary plan first. A saved-output region with identical
     // structure must materialize the intermediate even on a plan cache hit.
-    for (int repeat = 0; repeat < 2; ++repeat)
+    CHECK(!gpu.try_begin_saved_expr(nn::SavedExprMode::Off), "off must decline");
+    for (auto mode : {nn::SavedExprMode::Reproducible, nn::SavedExprMode::Fast,
+                      nn::SavedExprMode::Reproducible})
     {
-        if (!gpu.try_begin_saved_expr()) return 1;
+        if (!gpu.try_begin_saved_expr(mode)) return 1;
         CHECK(!gpu.try_begin_saved_expr(), "nested region must decline");
         auto hidden = nn::test_fuse::mm_a(gpu, a0g, b0g, biasg, M, N);
         if (!hidden) return 1;
         auto output = nn::test_fuse::mm_b(gpu, *hidden, M, N);
         if (!gpu.end_expr() || !output) return 1;
-        CHECK(max_abs_diff(matrix_of(*hidden), matrix_of(*c1)) < 1e-4f, "saved activation");
-        CHECK(max_abs_diff(matrix_of(*output), matrix_of(*c2)) < 1e-4f, "saved output");
+        auto h = matrix_of(*hidden), y = matrix_of(*output);
+        if (mode == nn::SavedExprMode::Fast)
+        {
+            CHECK(max_abs_diff(h, saved_ref) < 1e-4f, "fast saved activation");
+            CHECK(max_abs_diff(y, result_ref) < 1e-4f, "fast saved output");
+            continue;
+        }
+        CHECK(h.size() == saved_ref.size() &&
+                  std::memcmp(h.span().data(), saved_ref.span().data(), h.span().size_bytes()) == 0,
+              "saved activation matches eager bytes");
+        CHECK(y.size() == result_ref.size() &&
+                  std::memcmp(y.span().data(), result_ref.span().data(), y.span().size_bytes()) ==
+                      0,
+              "saved output matches eager bytes");
     }
     const bool ok = err < 1e-4f;
     std::printf("[%s] S5 matmul 链融合（matmul+bias → relu）  err=%.2e\n", ok ? "PASS" : "FAIL",

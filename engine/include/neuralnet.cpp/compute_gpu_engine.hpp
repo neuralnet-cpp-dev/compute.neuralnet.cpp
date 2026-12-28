@@ -189,12 +189,12 @@ public:
         return {};
     }
 
-    [[nodiscard]] bool try_begin_saved_expr() override
+    [[nodiscard]] bool try_begin_saved_expr(SavedExprMode mode) override
     {
-        if (fused::recording_graph()) return false;
+        if (mode == SavedExprMode::Off || fused::recording_graph()) return false;
         auto started = begin_expr();
         if (!started) return false;
-        fused::recording_graph()->save_all_outputs = true;
+        fused::recording_graph()->saved_mode = mode;
         return true;
     }
 
@@ -1879,9 +1879,8 @@ public:
     //   #f  细 tile（输出块 64²→16²，网格 ×16，逐位与基础键一致）；
     //   #ks K 切分第一段（每 WG 一段 K 写部分和，PC 7 槽）+
     //   #kr 伴生归约（跨段升序求和 + 尾链 → 最终输出）。
-    // 资格与生成器同源（spec.matmul、无 fold、raxis<0）；#ks/#kr 额外要求
-    // extras 空（生成器拒绝）。每个结构键每进程只尝试一次（attempted 集合，
-    // 覆盖成功/失败/生成器未加载全部终态——失败重试会在热路径重付 shaderc）。
+    // 资格与生成器同源（spec.matmul、无 fold、raxis<0）。多输出由 #kr 写回。
+    // 每个结构键每进程只尝试一次，避免在热路径重复支付 shaderc 编译成本。
     // 任何失败一律降级（打一行告警后留在基础网格路径），绝不阻断基础键路径。
     // ⚠ #ks/#kr 跨段 K 累加序 ≠ 逐 k 串联 → 移动 GPU 字节锚（AOT 时代已裁定
     //   放行，见 history「K 切分」条）。
@@ -1891,8 +1890,11 @@ public:
     // 一次（attempted 按 base_name 隔离；.nnk 存储键恒从 raw_key 推导 → 第
     // 二次调用只补建 pipeline，不重付 shaderc）。
     void ensure_mm_grid_variants_(const std::string& base_name, const std::string& raw_key,
-                                  const nn::ExprSpec& spec, std::uint32_t prec_sig) const
+                                  const nn::ExprSpec& spec, std::uint32_t prec_sig,
+                                  bool saved_projection = false) const
     {
+        // 多输出的两段式只由可复现策略预检。其他路径保留已有网格并省去编译。
+        if (!spec.extras.empty() && !saved_projection) return;
         // 仅 V0（分派哨兵/静态签名变体留后续；#ks/#kr 生成器也拒分派哨兵）
         if (prec_sig != 0) return;
         if (!spec.matmul || spec.fold || nn::expr_spec_reduce_axis(spec) >= 0) return;
@@ -1907,23 +1909,21 @@ public:
         {
             const char* suffix;
             std::uint32_t variant;
-            bool extras_forbidden;     // #ks/#kr/#ksa：多输出结构生成器拒绝
             bool pure_matmul_only;     // #ksa：仅无尾链纯 matmul（尾链须 #kr 后补跑）
         };
         constexpr Var kVars[] = {
-            { nn::EXPR_MM_FINE_SUFFIX, NNK_VARIANT_MM_FINE, false, false },
-            { nn::EXPR_MM_KSPLIT_SUFFIX, NNK_VARIANT_MM_KSPLIT, true, false },
-            { nn::EXPR_MM_KSPLIT_REDUCE_SUFFIX, NNK_VARIANT_MM_KSPLIT_REDUCE, true, false },
+            {nn::EXPR_MM_FINE_SUFFIX, NNK_VARIANT_MM_FINE, false},
+            {nn::EXPR_MM_KSPLIT_SUFFIX, NNK_VARIANT_MM_KSPLIT, false},
+            {nn::EXPR_MM_KSPLIT_REDUCE_SUFFIX, NNK_VARIANT_MM_KSPLIT_REDUCE, false},
             // 原子单遍（实验 NN_MM_KSPLIT_ATOMIC）：内容与开关无关（键不同 →
             // 无缓存污染），运行期按 env 决定是否派发；无尾链资格与生成器同源
-            { nn::EXPR_MM_KSPLIT_ATOMIC_SUFFIX, NNK_VARIANT_MM_KSPLIT_ATOMIC, true, true },
+            {nn::EXPR_MM_KSPLIT_ATOMIC_SUFFIX, NNK_VARIANT_MM_KSPLIT_ATOMIC, true},
         };
         const nn::FusedKernelMeta base_meta = nn::fused_kernel_meta_of(spec);
         bool generated_any = false;
         for (const auto& v : kVars)
         {
-            if (v.extras_forbidden && !spec.extras.empty()) continue;
-            if (v.pure_matmul_only && !spec.instrs.empty()) continue;   // 有尾链 → 只走 #ks/#kr
+            if (v.pure_matmul_only && (!spec.instrs.empty() || !spec.extras.empty())) continue;
             const std::string vkey = base_name + v.suffix;
             if (backend_->has_fused_shader(vkey)) continue;   // 已建（幂等）
             // .nnk 存储键恒以 raw_key 推导（跨命名空间共享同一份 SPIR-V）
@@ -2642,11 +2642,10 @@ public:
 
     // P4：已 canonical 的入口——融合图计划缓存已带 canon spec 与 key，
     // 直接复用（不再每 dispatch canonicalize + expr_spec_key）。
-    [[nodiscard]] exstl::Result<void> eval_expr_multi_into_canon_(const ExprSpec& spec,
-                                                           const std::string& key,
-                                                           std::span<const Tensor> inputs,
-                                                           std::size_t rows, std::size_t cols,
-                                                           std::span<Tensor> outs)
+    [[nodiscard]] exstl::Result<void>
+    eval_expr_multi_into_canon_(const ExprSpec& spec, const std::string& key,
+                                std::span<const Tensor> inputs, std::size_t rows, std::size_t cols,
+                                std::span<Tensor> outs, bool preserve_split_order = false)
     {
 #ifndef NN_FUSED_REGISTRY_EMBEDDED
         // 无注册表模式（NN_EXPR_SCAN 收集器 TU）：融合分支整体不编译；
@@ -2683,7 +2682,8 @@ public:
                 owned.push_back(std::move(t));
                 slots.push_back(owned.back());
             }
-            EX_TRY(r, eval_expr_multi_into_canon_(spec, key, *in32, rows, cols, slots));
+            EX_TRY(r,
+                   eval_expr_multi_into_canon_(spec, key, *in32, rows, cols, slots, preserve_split_order));
             for (std::size_t i = 0; i < outs.size(); ++i)
             {
                 if (outs[i].precision() != Precision::F32)
@@ -2714,16 +2714,16 @@ public:
             }
             std::vector<GpuTensor*> extra_ptrs(ptrs.begin() + 1, ptrs.end());
             const auto vp = nn::expr_spec_runtime_view_params(spec);
-            auto r = backend_->run_fused_gpu(fs->key, fi_r->bufs, spec.consts, rows, cols,
-                                             /*vector_out=*/false, vp, spec.rparams, ptrs[0],
-                                             // P10-①：按 spec 填 matmul 形态参数（无 matmul
-                                             // 段时 nullopt/1/0——与 run_fused_gpu 的对称
-                                             // 防呆同源；多消费者 matmul 头分量必需）
-                                             nn::expr_spec_runtime_matmul_k(spec),
-                                             nn::expr_spec_runtime_matmul_batch(spec),
-                                             nn::expr_spec_runtime_matmul_trans(spec),
-                                             /*fold_k=*/std::nullopt,
-                                             /*out_f16=*/false, /*prec_sig=*/0, extra_ptrs);
+            auto r = backend_->run_fused_gpu(
+                fs->key, fi_r->bufs, spec.consts, rows, cols,
+                /*vector_out=*/false, vp, spec.rparams, ptrs[0],
+                // P10-①：按 spec 填 matmul 形态参数（无 matmul
+                // 段时 nullopt/1/0——与 run_fused_gpu 的对称
+                // 防呆同源；多消费者 matmul 头分量必需）
+                nn::expr_spec_runtime_matmul_k(spec), nn::expr_spec_runtime_matmul_batch(spec),
+                nn::expr_spec_runtime_matmul_trans(spec),
+                /*fold_k=*/std::nullopt,
+                /*out_f16=*/false, /*prec_sig=*/0, extra_ptrs, preserve_split_order);
             EX_TRY_CHECK(r);
             return {};
         }
@@ -2752,14 +2752,14 @@ public:
             EX_TRY_CHECK(backend_->ensure_fused_kernel(key, *spv_r, meta, spec));
             std::vector<GpuTensor*> extra_ptrs(ptrs.begin() + 1, ptrs.end());
             const auto vp = nn::expr_spec_runtime_view_params(spec);
-            auto r = backend_->run_fused_gpu(key, fi_r->bufs, spec.consts, rows, cols,
-                                             /*vector_out=*/false, vp, spec.rparams, ptrs[0],
-                                             // P10-①：同上——按 spec 填 matmul 形态参数
-                                             nn::expr_spec_runtime_matmul_k(spec),
-                                             nn::expr_spec_runtime_matmul_batch(spec),
-                                             nn::expr_spec_runtime_matmul_trans(spec),
-                                             /*fold_k=*/std::nullopt,
-                                             /*out_f16=*/false, /*prec_sig=*/0, extra_ptrs);
+            auto r = backend_->run_fused_gpu(
+                key, fi_r->bufs, spec.consts, rows, cols,
+                /*vector_out=*/false, vp, spec.rparams, ptrs[0],
+                // P10-①：同上——按 spec 填 matmul 形态参数
+                nn::expr_spec_runtime_matmul_k(spec), nn::expr_spec_runtime_matmul_batch(spec),
+                nn::expr_spec_runtime_matmul_trans(spec),
+                /*fold_k=*/std::nullopt,
+                /*out_f16=*/false, /*prec_sig=*/0, extra_ptrs, preserve_split_order);
             EX_TRY_CHECK(r);
             return {};
         }
@@ -2961,6 +2961,16 @@ private:
             d.out = out_it->second;
             // 复合降级判定（与原循环同判据：写穿前置条件不满足即逐成员派发）
             d.degraded = k.members.size() > 1 && !composite_kernel_available_(k, d.ins, d.out);
+            if (!d.degraded && g.saved_mode == SavedExprMode::Reproducible &&
+                k.canon.matmul && !k.canon.extras.empty())
+            {
+                // 未生成完整变体时走原成员，避免融合静默改变 K 累加顺序。
+                EX_TRY_CHECK(ensure_cache_());
+                ensure_mm_grid_variants_(k.spec_key, k.spec_key, k.canon, 0, true);
+                d.degraded = !backend_->has_fused_shader(k.spec_key + nn::EXPR_MM_FINE_SUFFIX) ||
+                             !backend_->has_fused_shader(k.spec_key + nn::EXPR_MM_KSPLIT_SUFFIX) ||
+                             !backend_->has_fused_shader(k.spec_key + nn::EXPR_MM_KSPLIT_REDUCE_SUFFIX);
+            }
             // P2 写穿成员输出（成员序，tail 之后；派发输出槽 [1..]，与
             // spec.extras 同序——fuse 构造时即按 members 去尾序登记）
             if (!k.spec.extras.empty() && !d.degraded)
@@ -3204,7 +3214,8 @@ private:
                 outs.push_back(d.out);
                 for (const Tensor& t : d.extras)
                     outs.push_back(t);
-                auto r = eval_expr_multi_into_canon_(k.canon, k.spec_key, d.ins, k.rows, k.cols, outs);
+                auto r = eval_expr_multi_into_canon_(k.canon, k.spec_key, d.ins, k.rows, k.cols,
+                                                     outs, g.saved_mode == SavedExprMode::Reproducible);
                 EX_TRY_CHECK(r);
             }
         }

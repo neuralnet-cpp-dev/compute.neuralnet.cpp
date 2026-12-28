@@ -187,11 +187,21 @@ struct ExprGraphNode
 // ── 图（录制期累积） ─────────────────────────────────────────────────────
 // D3 修复：node_outputs 移入 ExprGraph（随图一起堆分配、thread-local 指针
 // 持有），消除 GpuEngine 成员 node_outputs_ 的跨线程共享数据竞争。
+// 保存激活时保留所有成员输出，反向可继续引用任意中间结果。
+// Reproducible 保持分段求和顺序，Fast 允许对融合投影使用单遍求和。
+enum class SavedExprMode : std::uint8_t
+{
+    Off,
+    Reproducible,
+    Fast,
+};
+
 struct ExprGraph
 {
     std::vector<ExprGraphNode> nodes;
     // 层内的反向缓存可能持有任意节点。只允许所有成员都写回的融合。
-    bool save_all_outputs = false;
+    SavedExprMode saved_mode = SavedExprMode::Off;
+    [[nodiscard]] bool saves_outputs() const noexcept { return saved_mode != SavedExprMode::Off; }
     // 占位 Tensor 的 virtual_tag → 节点下标（录制时建立，供依赖识别）
     std::unordered_map<std::uint64_t, int> node_by_tag;
     // 节点下标 → 占位输出 Tensor（end_expr 时写入真实结果）
@@ -421,7 +431,7 @@ namespace fused
     // ── 尝试把节点 bi 并入当前 kernel（cur） ───────────────────────────
     const auto try_append = [&](FusedKernel& cur, int bi) -> bool
     {
-        if (g.save_all_outputs) return false; // 单输出链会消除中间结果
+        if (g.saves_outputs()) return false; // 单输出链会消除中间结果
         const ExprGraphNode& B = g.nodes[static_cast<std::size_t>(bi)];
         const int tail = cur.tail;
         const ExprSpec& A = cur.spec;   // 当前复合 spec（含 tail 及之前节点）
@@ -670,7 +680,9 @@ namespace fused
         if (N.vector_out || !prec_ok || N.spec.instrs.empty() ||
             N.spec.fold || expr_spec_reduce_axis(N.spec) != -1)
             return false;
-        if (N.spec.matmul) return consumers[i].size() >= 2;
+        // 保存输出时，即便仅有一个图内消费者，反向缓存也可能读取投影。
+        // 允许带尾链的矩阵乘作为写穿分量头，仍受 comp_append 的资源检查。
+        if (N.spec.matmul) return g.saves_outputs() || consumers[i].size() >= 2;
         return true;
     };
     std::vector<int> uf_parent(g.nodes.size());
@@ -1008,7 +1020,7 @@ struct FusedKernelPlan
         }
     };
     mix_u64(static_cast<std::uint64_t>(g.nodes.size()));
-    if (g.save_all_outputs) mix_u64(0x53415645414c4cull);
+    if (g.saves_outputs()) mix_u64(0x5341564500000000ull | static_cast<std::uint64_t>(g.saved_mode));
     // RV-03：写目标按**共享结构**进 key —— 同 dst 的节点归同一个组号（按首次出现
     // 顺序编号 1,2,…；0 = 新占位存储）。直接用指针值会让"每步新建的目标张量"
     // （Muon 的临时累加器等）每步产生新 key，白白丢掉 P2-12 的图级计划缓存。

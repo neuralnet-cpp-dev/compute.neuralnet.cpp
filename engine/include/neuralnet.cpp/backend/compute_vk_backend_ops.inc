@@ -145,7 +145,7 @@ run_fused_gpu(const std::string& shader_name,
               // shader 支持（`#x`/typed/native16 变体不生成 extras，见 expr_glsl_gen；
               // P10-④ 起 f16 分量由引擎侧边界 cast 折回 f32 后到此，绑定类型
               // 因此恒为 f32——本参数对元素类型无感，槽序/字节即契约）。
-              std::span<GpuTensor* const> extra_outs = {})
+              std::span<GpuTensor* const> extra_outs = {}, bool preserve_split_order = false)
 {
     if (!initialized_) EX_FAIL("GPU backend not initialized");
     const auto prof_t0 = std::chrono::steady_clock::now();
@@ -188,7 +188,7 @@ run_fused_gpu(const std::string& shader_name,
     // #kr 跨段升序求和 + 跑尾链落最终输出。S = clamp(ceil(阈值/网格),
     // 2, MAX_S)（NN_MM_KSPLIT_S 可强制，A/B 调参）；span 上取 16 对齐
     // （生成器 vec4 快路径的段界 k 连续判据依赖它）。
-    // 门槛：V0（#ks/#kr 只注册基础键）、纯 matmul、无 extras、f32、
+    // 门槛：V0（#ks/#kr 只注册基础键）、纯 matmul、f32、
     // #ks+#kr 同时注册（配对）、NN_MM_NO_FINE 与 NN_MM_NO_KSPLIT 均未关。
     // ⚠ 跨段 K 累加序 ≠ 逐 k 串联 → **移动 GPU 字节锚**（已裁定放行，
     // 与 P2-2 同处置：重测 + 更新 §12 + history 记新旧值）。
@@ -213,8 +213,8 @@ run_fused_gpu(const std::string& shader_name,
             fused_kernels_.count(shader_name + nn::EXPR_MM_FINE_SUFFIX) != 0)
             use_fine = true;
         const bool has_two_pass =
-            !is_disp && !mm_ksplit_disabled() && extra_outs.empty() && matmul_k && *matmul_k > 0 &&
-            fused_kernels_.count(shader_name + nn::EXPR_MM_KSPLIT_SUFFIX) != 0 &&
+            !is_disp && !mm_ksplit_disabled() && (extra_outs.empty() || preserve_split_order) && matmul_k &&
+            *matmul_k > 0 && fused_kernels_.count(shader_name + nn::EXPR_MM_KSPLIT_SUFFIX) != 0 &&
             fused_kernels_.count(shader_name + nn::EXPR_MM_KSPLIT_REDUCE_SUFFIX) != 0;
         const bool has_atomic =
             mm_ksplit_atomic_enabled() && output_override == nullptr && !mm_ksplit_disabled() &&
@@ -501,10 +501,10 @@ run_fused_gpu(const std::string& shader_name,
         const std::uint32_t ks_valid = (k32 + ks_span - 1u) / ks_span;
         fill_head(pc_kr, 6, ks_valid, matmul_batch, 0u);
 
-        // 3. 描述符集：#ks = N 输入 + 1 部分和；#kr = N 输入 + 部分和 + 输出
+        // 3. #ks 只绑定输入和部分和，#kr 追加主输出及需要保留的中间结果。
         const std::size_t n_in = inputs.size();
         std::vector<VkBuffer> ks_bindings(n_in + 1);
-        std::vector<VkBuffer> kr_bindings(n_in + 2);
+        std::vector<VkBuffer> kr_bindings(n_in + 2 + extra_outs.size());
         for (std::size_t i = 0; i < n_in; ++i)
         {
             ks_bindings[i] = gpu_vk_impl(*inputs[i]);
@@ -513,6 +513,8 @@ run_fused_gpu(const std::string& shader_name,
         ks_bindings[n_in] = gpu_vk_impl(partial.buffer());
         kr_bindings[n_in] = gpu_vk_impl(partial.buffer());
         kr_bindings[n_in + 1] = gpu_vk_impl(output.buffer());
+        for (std::size_t i = 0; i < extra_outs.size(); ++i)
+            kr_bindings[n_in + 2 + i] = gpu_vk_impl(extra_outs[i]->buffer());
 
         auto ds1_r = alloc_desc_set_for(ks_pipe.descriptor_layout(), ks_bindings);
         EX_TRY_CHECK(ds1_r);
@@ -567,6 +569,8 @@ run_fused_gpu(const std::string& shader_name,
         ts_dispatch(cmd, "fused_mm", (count + 256u - 1u) / 256u, 1u, 1u, shader_name,
                     nn::EXPR_MM_KSPLIT_REDUCE_SUFFIX);
         record_output_barrier(cmd, gpu_vk_impl(output.buffer()));
+        for (const auto* extra : extra_outs)
+            record_output_barrier(cmd, gpu_vk_impl(extra->buffer()));
 
         // 5. 提交（独立模式等待后两个描述符集均可回收；批量模式由帧池
         //    reset 统一回收，与既有路径一致）——本块只在 `owns_cmd`
@@ -1035,8 +1039,8 @@ run_fused_gpu(const std::string& shader_name,
     const std::uint32_t n_in = static_cast<std::uint32_t>(spec.views.size());
     const std::uint32_t num_bindings =
         is_disp ? (2u * n_in + 2u)
-                : is_kr ? (n_in + 2u)
-                        : (n_in + 1u + static_cast<std::uint32_t>(spec.extras.size()));
+                : (n_in + 1u + (is_kr ? 1u : 0u) +
+                   (is_ks ? 0u : static_cast<std::uint32_t>(spec.extras.size())));
     // 分派变体在固定头末尾多一个 uint prec（生成器同位置声明）；
     // K 切分第一段（#ks / #ksa）固定头 7 槽（matmul 6 + ks_span，生成器
     // declare 同位置）——与 destroy.inc `is_ks ? 7u : ...` 同源。

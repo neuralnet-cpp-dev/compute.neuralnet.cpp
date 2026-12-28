@@ -1157,6 +1157,12 @@ void test_plan_cache_runtime_values()
     auto g2 = build(Case{3, 0, 4, Scalar{1}});
     CHECK(nn::graph_cache_key(*g2) == nn::graph_cache_key(*g1),
           "#M1: 结构相同（仅运行期值不同）应同 key —— 用例确为命中路径");
+    g2->saved_mode = nn::SavedExprMode::Reproducible;
+    const auto repro_key = nn::graph_cache_key(*g2);
+    CHECK(repro_key != nn::graph_cache_key(*g1), "ordinary and saved plan keys must differ");
+    g2->saved_mode = nn::SavedExprMode::Fast;
+    CHECK(nn::graph_cache_key(*g2) != repro_key, "numeric policy must participate in plan identity");
+    g2->saved_mode = nn::SavedExprMode::Off;
     const auto k2 = run_cached(*g2);
     CHECK(hits == 1, "#M1: 第二张图必须命中缓存计划");
     if (k2.size() != 2) return;

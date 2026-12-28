@@ -516,10 +516,10 @@ inline void glsl_emit_matmul_tail_fn(std::ostringstream& L, const ExprSpec& spec
         // P10-① 多输出（extras）：尾链寄存器存活期内写额外输出缓冲——索引与
         // 主输出同式（grow*cols+col == (batch*m_per+row)*cols+col；调用方已在
         // rr<m_per && cc<cols 守卫内）。仅 spec.extras 非空时发射：
-        // ksplit_reduce 恒 extras 空（其资格守卫拒绝）→ 不会出现 bex 未声明引用。
+        // 分段 K 归约时由第二段绑定 bex，所有输出使用同一份最终累加值。
         for (std::size_t k = 0; k < spec.extras.size(); ++k)
-            L << "    bex" << k << "[grow * cols + col] = r"
-              << static_cast<int>(spec.extras[k]) << ";\n";
+            L << "    bex" << k << "[grow * cols + col] = r" << static_cast<int>(spec.extras[k])
+              << ";\n";
         L << "    return r" << last_dst << ";\n";
     }
     else
@@ -604,10 +604,8 @@ inline void glsl_emit_matmul_tail_fn(std::ostringstream& L, const ExprSpec& spec
     // P10-① 多输出（extras）：仅 V0 全 f32（与逐元素生成器同款门禁——extras
     // 的元素类型不在 ExprPrecSig 里，typed/分派/native16 变体不发 extras）；
     // P10-④ 起分量门禁为 F32/F16，但 f16 分量在引擎侧边界 cast 折回 f32 后
-    // 才到本函数 ⇒ 此处 sig 恒 0，门保留为安全网。ksplit 拒绝不变（部分和
-    // 不跑尾链，写穿无意义）。
-    // #ks 写部分和不跑尾链 → 拒绝（运行期留在细 tile 路径，降级非错误）。
-    if (!spec.extras.empty() && (sig != 0 || k_split)) return {};
+    // 才到本函数。K 切分第一段仅产出部分和，额外输出由第二段负责。
+    if (!spec.extras.empty() && (sig != 0 || k_split_atomic)) return {};
     // 原子单遍（#ksa，实验）：必须挂在 k_split 上；尾链恒等（无逐元素链——
     // CAS 直写最终输出，没有 #kr 在求和后补跑尾链的机会）；仅 V0 f32。
     // 资格与 ensure_mm_grid_variants_ 的 pure_matmul_only 门同源。
@@ -728,9 +726,9 @@ inline void glsl_emit_matmul_tail_fn(std::ostringstream& L, const ExprSpec& spec
     // P10-① 多输出（extras，V0 only——守卫在函数头）：bex<k> 绑定在主输出
     // 之后（binding = n_inputs+1+k，与逐元素生成器 / 后端 extra_outs 槽同序；
     // 写点在 eval_tail 内，见 glsl_emit_matmul_tail_fn）。
-    for (std::size_t k = 0; k < spec.extras.size(); ++k)
-        L << "layout(std430, binding = " << (n_inputs + 1 + k)
-          << ") writeonly buffer BufOut" << (k + 1) << " { float bex" << k << "[]; };\n";
+    for (std::size_t k = 0; !k_split && k < spec.extras.size(); ++k)
+        L << "layout(std430, binding = " << (n_inputs + 1 + k) << ") writeonly buffer BufOut"
+          << (k + 1) << " { float bex" << k << "[]; };\n";
     // vec4 别名视图（A/B 全局快路径专用；同 binding 双声明 std430，op 级
     // matmul_tiled 同款）。a_slot==b_slot 时不发别名、快路径整体关闭。
     // f16 槽的别名用 uvec2（4×half = 8B，std430 步长恰好 8）→ 由
@@ -842,7 +840,7 @@ inline void glsl_emit_matmul_tail_fn(std::ostringstream& L, const ExprSpec& spec
     };
 
     // ── 尾逐元素链：eval_tail(mm, row, col, batch)（与 #kr 共用同一实现）──
-    glsl_emit_matmul_tail_fn(L, spec, sig, n_inputs);
+    if (!k_split) glsl_emit_matmul_tail_fn(L, spec, sig, n_inputs);
 
     // ── load_tiles：协作加载 A/B 分块（BK×B）→ 指定 stage。双缓冲流水的
     //    发射端：前奏调 load_tiles(0,0)，主循环内 if (t+1<num_tiles)
@@ -1251,11 +1249,11 @@ inline void glsl_emit_matmul_tail_fn(std::ostringstream& L, const ExprSpec& spec
 {
     // 资格 = 与 #ks/细 tile 同源：纯 matmul、无 fold、raxis<0、**静态签名**
     // （sig==0 或具体签名；运行期分派哨兵与 #ks 同款被拒——它的 `prec` PC
-    // 槽 + 双视图与"部分和缓冲恒 f32"的绑定形态不相容）、无 extras（多输出
-    // 结构不产 K 切分变体）。防御性拒绝，返回空 → 上层 [skip]，运行期留在
+    // 槽 + 双视图与"部分和缓冲恒 f32"的绑定形态不相容）。多输出限 V0。
+    // 防御性拒绝，返回空 → 上层 [skip]，运行期留在
     // 细 tile 路径（降级，不是错误）。
     if (expr_prec_sig_is_dispatch(sig) || spec.fold || !spec.matmul ||
-        expr_spec_reduce_axis(spec) != -1 || !spec.extras.empty())
+        expr_spec_reduce_axis(spec) != -1 || (!spec.extras.empty() && sig != 0))
         return {};
     const std::size_t n_inputs = spec.views.size();
     if (n_inputs + 2 > EXPR_MAX_INPUTS + 2) return {};
@@ -1281,6 +1279,9 @@ inline void glsl_emit_matmul_tail_fn(std::ostringstream& L, const ExprSpec& spec
       << ") readonly buffer BufPart { float bpart[]; };\n";
     L << "layout(std430, binding = " << (n_inputs + 1) << ") writeonly buffer BufOut { "
       << (out_f16 ? "float16_t" : "float") << " bout[]; };\n";
+    for (std::size_t k = 0; k < spec.extras.size(); ++k)
+        L << "layout(std430, binding = " << (n_inputs + 2 + k) << ") writeonly buffer BufOut"
+          << (k + 1) << " { float bex" << k << "[]; };\n";
     L << "\n";
     // 分组归约视图辅助（尾链含 GroupedReduce 视图时需要；纯 Linear 时为空）
     glsl_emit_grouped_reduce_helpers(L, spec, sig, /*f16_native=*/false);
