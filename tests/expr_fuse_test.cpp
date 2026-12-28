@@ -258,6 +258,19 @@ int run_matmul_chain(nn::ComputeEngine& cpu, nn::ComputeEngine& gpu)
     if (!g2) return 1;
 
     const Scalar err = max_abs_diff(matrix_of(*c2), matrix_of(*g2));
+    // Prime the ordinary plan first. A saved-output region with identical
+    // structure must materialize the intermediate even on a plan cache hit.
+    for (int repeat = 0; repeat < 2; ++repeat)
+    {
+        if (!gpu.try_begin_saved_expr()) return 1;
+        CHECK(!gpu.try_begin_saved_expr(), "nested region must decline");
+        auto hidden = nn::test_fuse::mm_a(gpu, a0g, b0g, biasg, M, N);
+        if (!hidden) return 1;
+        auto output = nn::test_fuse::mm_b(gpu, *hidden, M, N);
+        if (!gpu.end_expr() || !output) return 1;
+        CHECK(max_abs_diff(matrix_of(*hidden), matrix_of(*c1)) < 1e-4f, "saved activation");
+        CHECK(max_abs_diff(matrix_of(*output), matrix_of(*c2)) < 1e-4f, "saved output");
+    }
     const bool ok = err < 1e-4f;
     std::printf("[%s] S5 matmul 链融合（matmul+bias → relu）  err=%.2e\n", ok ? "PASS" : "FAIL",
                 static_cast<double>(err));
@@ -819,6 +832,7 @@ int main()
 
     int fail = 0;
     fail += run_chain3(*cpu_engine, *gpu_engine);
+    CHECK(!cpu_engine->try_begin_saved_expr(), "CPU keeps eager evaluation");
     fail += run_independent(*cpu_engine, *gpu_engine);
     fail += run_matmul_chain(*cpu_engine, *gpu_engine);
     fail += run_rowreduce_broadcast(*cpu_engine, *gpu_engine);

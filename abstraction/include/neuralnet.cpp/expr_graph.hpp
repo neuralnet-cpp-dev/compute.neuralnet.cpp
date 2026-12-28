@@ -190,6 +190,8 @@ struct ExprGraphNode
 struct ExprGraph
 {
     std::vector<ExprGraphNode> nodes;
+    // 层内的反向缓存可能持有任意节点。只允许所有成员都写回的融合。
+    bool save_all_outputs = false;
     // 占位 Tensor 的 virtual_tag → 节点下标（录制时建立，供依赖识别）
     std::unordered_map<std::uint64_t, int> node_by_tag;
     // 节点下标 → 占位输出 Tensor（end_expr 时写入真实结果）
@@ -419,6 +421,7 @@ namespace fused
     // ── 尝试把节点 bi 并入当前 kernel（cur） ───────────────────────────
     const auto try_append = [&](FusedKernel& cur, int bi) -> bool
     {
+        if (g.save_all_outputs) return false; // 单输出链会消除中间结果
         const ExprGraphNode& B = g.nodes[static_cast<std::size_t>(bi)];
         const int tail = cur.tail;
         const ExprSpec& A = cur.spec;   // 当前复合 spec（含 tail 及之前节点）
@@ -1005,6 +1008,7 @@ struct FusedKernelPlan
         }
     };
     mix_u64(static_cast<std::uint64_t>(g.nodes.size()));
+    if (g.save_all_outputs) mix_u64(0x53415645414c4cull);
     // RV-03：写目标按**共享结构**进 key —— 同 dst 的节点归同一个组号（按首次出现
     // 顺序编号 1,2,…；0 = 新占位存储）。直接用指针值会让"每步新建的目标张量"
     // （Muon 的临时累加器等）每步产生新 key，白白丢掉 P2-12 的图级计划缓存。

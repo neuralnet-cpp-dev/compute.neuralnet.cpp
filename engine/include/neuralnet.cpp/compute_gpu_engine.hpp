@@ -189,6 +189,15 @@ public:
         return {};
     }
 
+    [[nodiscard]] bool try_begin_saved_expr() override
+    {
+        if (fused::recording_graph()) return false;
+        auto started = begin_expr();
+        if (!started) return false;
+        fused::recording_graph()->save_all_outputs = true;
+        return true;
+    }
+
     [[nodiscard]] exstl::Result<void> end_expr() override
     {
         NN_STEP_NOTE("end_expr");

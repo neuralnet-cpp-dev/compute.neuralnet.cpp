@@ -290,6 +290,11 @@ public:
     [[nodiscard]] virtual exstl::Result<void> begin_expr() = 0;
     [[nodiscard]] virtual exstl::Result<void> end_expr() = 0;
 
+    // 训练前向的纯表达式段。true 时调用者负责同线程 end_expr，所有返回张量
+    // 均可在段外读。false 表示未开始录制（CPU、已有外层录制或后端不支持）。
+    // 段内只允许产生新张量的表达式，不能穿插非表达式原语或宿主读写。
+    [[nodiscard]] virtual bool try_begin_saved_expr() { return false; }
+
     // ── 批处理中点刷新（防 TDR）────────────────────────────────────────────
     // GPU 引擎：提交当前 command buffer 并等待完成，然后自动开始新的录制。
     // 可在 forward 与 backward 之间调用，将一次大提交拆分为多次小提交，
