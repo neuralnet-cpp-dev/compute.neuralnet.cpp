@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <neuralnet.cpp/model_program.hpp>
+#include <neuralnet.cpp/expr_dsl.hpp>
 #include <exstl/error_macros.hpp>
 #include <array>
 
@@ -19,6 +20,44 @@ int main()
         constexpr std::array<float, 1> data{17};
         EX_UNWRAP(probe->write(alias, std::span<const float>(data)));
         if (probe->clone(x)) return 13;
+    }
+    // Compile a mutable region once. The second replay must use the new
+    // coefficient, existing destination and a different input allocation.
+    {
+        auto rec = std::make_shared<nn::ModelRecorder>();
+        auto a = rec->create_tensor(2, 1);
+        auto b = rec->create_tensor(2, 1);
+        auto c = rec->create_tensor(2, 1);
+        const nn::Tensor writable[]{b,c};
+        EX_UNWRAP(rec->begin_kernel({&a, 1}, writable, 2));
+        auto view = EX_UNWRAP(rec->reshape(a, 1, 2));
+        auto column = EX_UNWRAP(rec->reshape(view, 2, 1));
+        nn::ComputeEngine& recorder = *rec;
+        EX_UNWRAP(recorder.begin_expr());
+        if (recorder.begin_expr()) return 20;
+        EX_UNWRAP(nn::dsl::compute_into(*rec, nn::dsl::leaf(b) * nn::dsl::rparam(rec->argument(0)) +
+                                               nn::dsl::leaf(column) * nn::dsl::rparam(rec->argument(1)), b));
+        EX_UNWRAP(rec->end_expr());
+        EX_UNWRAP(rec->zero(c));
+        auto kernel = EX_UNWRAP(rec->seal_kernel({&b, 1}));
+        rec.reset();
+        constexpr std::array<float, 2> numbers{2, 3};
+        auto input = EX_UNWRAP(nn::upload_span(*engine, 2, 1, nn::Precision::F32, numbers));
+        auto state = EX_UNWRAP(engine->clone(input));
+        auto scratch = EX_UNWRAP(engine->clone(input));
+        nn::Tensor slots[]{input, state, scratch};
+        if (nn::ModelFrame::bind(kernel, *engine, slots)) return 21;
+        for (int step = 0; step < 2; ++step)
+        {
+            const nn::Scalar args[]{1.f, 1.f + step};
+            auto frame = EX_UNWRAP(nn::ModelFrame::bind(kernel, *engine, slots, args));
+            if (frame.forward()) return 22;
+            auto result = EX_UNWRAP(frame.execute());
+            if (result.size() != 1 || !result[0].same_storage(state) || frame.execute()) return 23;
+            slots[0] = EX_UNWRAP(engine->clone(state));
+        }
+        if (EX_UNWRAP(nn::download_vector(*engine, state)) != std::vector<float>{12, 18}) return 24;
+        if (EX_UNWRAP(nn::download_vector(*engine, scratch)) != std::vector<float>{0, 0}) return 25;
     }
     auto capture = std::make_shared<nn::ModelRecorder>();
     auto ids = capture->create_tensor(3, 1);

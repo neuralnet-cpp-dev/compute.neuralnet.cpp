@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "program_inputs.hpp"
+#include <bit>
+#include <cmath>
 #include <algorithm>
 #include <limits>
 #include <optional>
@@ -29,6 +31,8 @@ class ModelProgram
         Rearrange,
         Gather,
         Scatter,
+        View,
+        Clear,
         Zero,
         Literal
     };
@@ -37,6 +41,7 @@ class ModelProgram
         Input,
         Parameter,
         Gradient,
+        Mutable,
         Stream,
         Temporary,
         Upstream
@@ -65,6 +70,8 @@ class ModelProgram
         std::vector<Slot> reads;
         Slot output = 0;
         ExprSpec spec;
+        std::vector<std::pair<std::size_t, std::size_t>> arguments;
+        bool begin_local = false;
         std::size_t rows = 0, cols = 0, batch = 0;
         bool inverse = false;
         SavedExprMode begin_mode = SavedExprMode::Off;
@@ -77,6 +84,9 @@ class ModelProgram
     std::vector<Node> nodes_;
     std::vector<Slot> bindings_;
     std::vector<Slot> saved_;
+    std::vector<Slot> results_;
+    std::size_t scalar_count_ = 0;
+    bool kernel_ = false;
     std::size_t split_ = 0;
     Slot logits_ = 0, upstream_ = 0, dx_ = 0;
 
@@ -84,6 +94,13 @@ class ModelProgram
 
 public:
     std::size_t forward_count() const { return split_; }
+    std::size_t node_count() const { return nodes_.size(); }
+    std::pair<std::size_t, std::size_t> output_shape() const
+    {
+        if (kernel_) return {};
+        const auto shape = buffers_[logits_].shape;
+        return {shape.rows, shape.cols};
+    }
     std::size_t backward_count() const { return nodes_.size() - split_; }
     std::span<const Slot> saved_slots() const { return saved_; }
     std::size_t scatter_count() const { return std::ranges::count(nodes_, Op::Scatter, &Node::op); }
@@ -98,6 +115,7 @@ class ModelFrame
     std::shared_ptr<const ModelProgram> plan_;
     ComputeEngine& engine_;
     std::vector<Tensor> values_;
+    std::vector<Scalar> scalars_;
     enum class Phase
     {
         Ready,
@@ -129,6 +147,10 @@ class ModelFrame
             return engine_.eval_expr_reduce(node.spec, args, node.rows, node.cols);
         case Op::Clone:
             return engine_.clone(args[0]);
+        case Op::View:
+            return engine_.reshape(args[0], shape.rows, shape.cols);
+        case Op::Clear:
+            break;
         case Op::Transpose:
             return engine_.transpose(args[0]);
         case Op::Rearrange:
@@ -158,6 +180,11 @@ class ModelFrame
         for (auto i = first; i < end; ++i)
         {
             const auto& node = plan_->nodes_[i];
+            if (node.begin_local)
+            {
+                EX_TRY_CHECK(engine_.begin_expr());
+                region.emplace(engine_.keepalive());
+            }
             if (node.begin_mode != SavedExprMode::Off &&
                 engine_.try_begin_saved_expr(node.begin_mode))
                 region.emplace(engine_.keepalive());
@@ -165,9 +192,22 @@ class ModelFrame
             for (auto slot : node.reads)
                 args.push_back(values_[slot]);
             auto& dst = values_[node.output];
-            if (node.op == Op::Into)
+            if (node.op == Op::Clear)
             {
-                EX_TRY_CHECK(engine_.eval_expr_into(node.spec, args, node.rows, node.cols, dst));
+                EX_TRY_CHECK(engine_.zero(dst));
+            }
+            else if (node.op == Op::Into)
+            {
+                if (node.arguments.empty())
+                {
+                    EX_TRY_CHECK(engine_.eval_expr_into(node.spec, args, node.rows, node.cols, dst));
+                }
+                else
+                {
+                    auto spec = node.spec;
+                    for (const auto& [index, arg] : node.arguments) spec.rparams[index] = scalars_[arg];
+                    EX_TRY_CHECK(engine_.eval_expr_into(spec, args, node.rows, node.cols, dst));
+                }
             }
             else if (node.op == Op::Scatter)
             {
@@ -196,11 +236,16 @@ public:
     ModelFrame(ModelFrame&&) = default;
 
     static exstl::Result<ModelFrame> bind(std::shared_ptr<const ModelProgram> plan,
-                                          ComputeEngine& engine, std::span<const Tensor> bindings)
+                                          ComputeEngine& engine, std::span<const Tensor> bindings,
+                                          std::span<const Scalar> scalars = {})
     {
         if (!plan || bindings.size() != plan->bindings_.size())
             EX_FAIL("model program: binding count mismatch");
         ModelFrame frame(plan, engine);
+        if (scalars.size() != plan->scalar_count_ ||
+            !std::ranges::all_of(scalars, [](Scalar x) { return std::isfinite(x); }))
+            EX_FAIL("model program: invalid scalar bindings");
+        frame.scalars_.assign(scalars.begin(), scalars.end());
         std::unordered_set<std::uintptr_t> seen;
         for (std::size_t i = 0; i < bindings.size(); ++i)
         {
@@ -214,10 +259,23 @@ public:
         return frame;
     }
 
+    exstl::Result<std::vector<Tensor>> execute()
+    {
+        if (!plan_ || !plan_->kernel_ || phase_ != Phase::Ready)
+            EX_FAIL("model program: expected an unused primitive region");
+        phase_ = Phase::Consumed;
+        EX_TRY_CHECK(run(0, plan_->nodes_.size()));
+        std::vector<Tensor> outputs;
+        for (auto slot : plan_->results_) outputs.push_back(values_[slot]);
+        values_.clear();
+        return outputs;
+    }
+
     exstl::Result<Tensor> forward()
     {
         NN_PROF_SCOPE("program.forward");
-        if (!plan_ || phase_ != Phase::Ready) EX_FAIL("model program: forward already executed");
+        if (!plan_ || plan_->kernel_ || phase_ != Phase::Ready)
+            EX_FAIL("model program: missing or already consumed forward region");
         phase_ = Phase::Consumed;
         EX_TRY_CHECK(run(0, plan_->split_));
         phase_ = Phase::AwaitingGradient;
@@ -252,6 +310,7 @@ class ModelRecorder final : public ComputeEngine, public ProgramInputs
     using Role = ModelProgram::Role;
     using Shape = ModelProgram::Shape;
     ModelProgram plan_;
+    bool local_ = false;
     std::vector<Tensor> witnesses_;
     // The engine NVI increments the storage epoch after an in-place call.
     // A host write through an alias otherwise bypasses the recording backend.
@@ -308,6 +367,9 @@ class ModelRecorder final : public ComputeEngine, public ProgramInputs
 
     exstl::Result<Tensor> produce(Node node, std::span<const Tensor> args, Shape shape)
     {
+        if (plan_.kernel_ && std::ranges::any_of(node.spec.rparams,
+                                                [](Scalar x) { return !std::isfinite(x); }))
+            EX_FAIL("program: dynamic scalars require an explicit destination");
         EX_TRY_CHECK(connect(node, args));
         EX_TRY(t, try_create_tensor(shape.rows, shape.cols, Precision::F32));
         EX_TRY(slot, declare(*t, Role::Temporary));
@@ -325,7 +387,21 @@ class ModelRecorder final : public ComputeEngine, public ProgramInputs
         // dependency even when the expression does not list it as a leaf.
         const bool scratch = node.op == Op::Into && buffer.role == Role::Temporary;
         const bool gradient = phase_ == Phase::Backward && buffer.role == Role::Gradient;
-        if (!scratch && !gradient) EX_FAIL("model capture: illegal destination for in-place write");
+        const bool persistent = plan_.kernel_ && buffer.role == Role::Mutable;
+        if (!scratch && !gradient && !persistent)
+            EX_FAIL("model capture: illegal destination for in-place write");
+        if (plan_.kernel_ && node.op == Op::Into)
+        {
+            for (std::size_t i = 0; i < node.spec.rparams.size(); ++i)
+            {
+                auto& value = node.spec.rparams[i];
+                if (std::isfinite(value)) continue;
+                const auto slot_id = std::bit_cast<std::uint32_t>(value) - kArgumentTag;
+                if (slot_id >= plan_.scalar_count_) EX_FAIL("model capture: invalid scalar slot");
+                node.arguments.emplace_back(i, slot_id);
+                value = 0;
+            }
+        }
         ++expected_epochs_[*slot];
         buffer.last_use = plan_.nodes_.size();
         node.output = *slot;
@@ -335,6 +411,40 @@ class ModelRecorder final : public ComputeEngine, public ProgramInputs
 
 public:
     ModelRecorder() : ComputeEngine(kHostDomain) {}
+    // Only used in the detached DSL visitor. The tagged quiet NaN is replaced
+    // by a slot before sealing, so equal-valued coefficients remain distinct.
+    static constexpr std::uint32_t kArgumentTag = 0x7fc10000u;
+    static constexpr Scalar argument(std::uint16_t index)
+    { return std::bit_cast<Scalar>(kArgumentTag + index); }
+
+    exstl::Result<void> begin_kernel(std::span<const Tensor> inputs,
+                                     std::span<const Tensor> destinations, std::size_t scalar_count)
+    {
+        if (phase_ != Phase::Init || scalar_count > 65536)
+            EX_FAIL("program: invalid primitive region");
+        plan_.kernel_ = true;
+        plan_.scalar_count_ = scalar_count;
+        for (const auto& t : inputs) EX_TRY_CHECK(declare(t, Role::Input));
+        for (const auto& t : destinations) EX_TRY_CHECK(declare(t, Role::Mutable));
+        phase_ = Phase::Forward;
+        return {};
+    }
+
+    exstl::Result<std::shared_ptr<const ModelProgram>> seal_kernel(std::span<const Tensor> outputs)
+    {
+        if (!plan_.kernel_ || phase_ != Phase::Forward || local_ || mode_ != SavedExprMode::Off ||
+            plan_.nodes_.empty()) EX_FAIL("program: incomplete primitive region");
+        for (const auto& t : witnesses_)
+            EX_TRY_CHECK(resolve(t));
+        for (const auto& t : outputs)
+        {
+            EX_TRY(slot, resolve(t));
+            plan_.results_.push_back(*slot);
+            plan_.buffers_[*slot].last_use = plan_.nodes_.size();
+        }
+        phase_ = Phase::Sealed;
+        return std::make_shared<const ModelProgram>(std::move(plan_));
+    }
     // Select the device DSL lowering. Host shape witnesses never escape
     // capture and each operand must resolve to a declared slot.
     Device device() const noexcept override { return Device::GPU; }
@@ -345,7 +455,7 @@ public:
     // The target engine still decides whether it can fuse each interval.
     bool try_begin_saved_expr(SavedExprMode mode) override
     {
-        if (phase_ != Phase::Forward || mode_ != SavedExprMode::Off || mode == SavedExprMode::Off)
+        if (local_ || phase_ != Phase::Forward || mode_ != SavedExprMode::Off || mode == SavedExprMode::Off)
             return false;
         region_start_ = plan_.nodes_.size();
         mode_ = mode;
@@ -354,6 +464,16 @@ public:
 
     exstl::Result<void> end_expr() override
     {
+        if (std::exchange(local_, false))
+        {
+            if (region_start_ == plan_.nodes_.size()) EX_FAIL("program: empty expression region");
+            for (auto i = region_start_; i < plan_.nodes_.size(); ++i)
+                if (plan_.nodes_[i].op != Op::Into && plan_.nodes_[i].op != Op::Eval)
+                    EX_FAIL("program: non-expression in local region");
+            plan_.nodes_[region_start_].begin_local = true;
+            plan_.nodes_.back().ends_region = true;
+            return {};
+        }
         if (mode_ == SavedExprMode::Off) EX_FAIL("model capture: missing saved expression region");
         const auto mode = std::exchange(mode_, SavedExprMode::Off);
         if (region_start_ == plan_.nodes_.size()) return {};
@@ -384,6 +504,7 @@ public:
 
     exstl::Result<Tensor> split(const Tensor& logits)
     {
+        if (plan_.kernel_) EX_FAIL("program: unexpected split");
         if (phase_ != Phase::Forward || mode_ != SavedExprMode::Off)
             EX_FAIL("model capture: incomplete forward region");
         EX_TRY(slot, resolve(logits));
@@ -473,6 +594,7 @@ private:
     exstl::Result<void> zero_impl(Tensor& dst) override
     {
         if (phase_ == Phase::Init) return {};
+        if (plan_.kernel_ && slots_.contains(dst.storage_id())) return update(Node(Op::Clear), {}, dst);
         if (phase_ == Phase::Sealed) EX_FAIL("model capture: recording already sealed");
         if (slots_.contains(dst.storage_id())) EX_FAIL("model capture: zero of an existing slot");
         EX_TRY(slot, declare(dst, Role::Temporary));
@@ -481,6 +603,12 @@ private:
         node.output = *slot;
         plan_.nodes_.push_back(std::move(node));
         return {};
+    }
+
+    exstl::Result<Tensor> reshape_impl(const Tensor& x, std::size_t rows, std::size_t cols) override
+    {
+        if (!plan_.kernel_) EX_FAIL("model capture: unsupported view");
+        return produce(Node(Op::View), {&x, 1}, {rows, cols});
     }
 
     exstl::Result<Tensor> clone_impl(const Tensor& x) override
@@ -549,7 +677,14 @@ private:
     exstl::Result<void> begin_batch() override
     { EX_FAIL("model capture: unsupported begin_batch"); }
     exstl::Result<void> end_batch() override { EX_FAIL("model capture: unsupported end_batch"); }
-    exstl::Result<void> begin_expr() override { EX_FAIL("model capture: unsupported begin_expr"); }
+    exstl::Result<void> begin_expr() override
+    {
+        if (!plan_.kernel_ || phase_ != Phase::Forward || local_ || mode_ != SavedExprMode::Off)
+            EX_FAIL("program: nested or misplaced expression region");
+        local_ = true;
+        region_start_ = plan_.nodes_.size();
+        return {};
+    }
     exstl::Result<Matrix> to_matrix(const Tensor&, Precision) override
     { EX_FAIL("model capture: unsupported to_matrix"); }
     exstl::Result<void> copy_from_impl(Tensor&, const Matrix&, bool) override

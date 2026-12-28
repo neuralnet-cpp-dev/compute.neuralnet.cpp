@@ -746,7 +746,7 @@ public:
         NN_PROF_OP("reshape");
         EX_TRY(ec, bind_check_({&t}));
         if (t.rows() * t.cols() != new_rows * new_cols) EX_FAIL("reshape: element count mismatch");
-        return NN_STEP_OUTPUT("reshape", t.reshape(new_rows, new_cols), t);
+        return NN_STEP_OUTPUT("reshape", reshape_impl(t, new_rows, new_cols), t);
     }
 
     // ── cast 原语（§7.5，唯一"变精度"算子，永远显式）────────────────
@@ -1709,6 +1709,9 @@ protected:
 
     // ── 纯数据搬运 ────────────────────────────────────────────────────────
     [[nodiscard]] virtual exstl::Result<Tensor> clone_impl(const Tensor& src) = 0;
+    [[nodiscard]] virtual exstl::Result<Tensor> reshape_impl(const Tensor& t, std::size_t rows,
+                                                             std::size_t cols)
+    { return t.reshape(rows, cols); }
     [[nodiscard]] virtual exstl::Result<void> copy_from_impl(Tensor& dst, const Matrix& src,
                                                       bool fresh_dst) = 0;
     [[nodiscard]] virtual exstl::Result<Tensor> slice_rows_impl(const Tensor& src, std::size_t start_row,
