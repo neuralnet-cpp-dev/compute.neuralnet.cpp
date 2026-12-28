@@ -1,0 +1,606 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include "program_inputs.hpp"
+#include <algorithm>
+#include <limits>
+#include <optional>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace nn
+{
+class ModelRecorder;
+class ModelFrame;
+
+// A sealed program owns specifications and slot numbers only. Shape witnesses,
+// their storage identities and the shadow model die with the recorder.
+class ModelProgram
+{
+    friend class ModelRecorder;
+    friend class ModelFrame;
+    using Slot = std::size_t;
+    enum class Op
+    {
+        Eval,
+        Reduce,
+        Into,
+        Clone,
+        Transpose,
+        Rearrange,
+        Gather,
+        Scatter,
+        Zero,
+        Literal
+    };
+    enum class Role
+    {
+        Input,
+        Parameter,
+        Gradient,
+        Stream,
+        Temporary,
+        Upstream
+    };
+
+    struct Shape
+    {
+        std::size_t rows, cols;
+        bool accepts(const Tensor& t) const
+        {
+            return t.valid() && t.precision() == Precision::F32 && t.rows() == rows &&
+                   t.cols() == cols;
+        }
+    };
+
+    struct Buffer
+    {
+        Shape shape;
+        Role role;
+        std::size_t last_use = 0;
+    };
+
+    struct Node
+    {
+        Op op;
+        std::vector<Slot> reads;
+        Slot output = 0;
+        ExprSpec spec;
+        std::size_t rows = 0, cols = 0, batch = 0;
+        bool inverse = false;
+        SavedExprMode begin_mode = SavedExprMode::Off;
+        bool ends_region = false;
+        std::vector<Scalar> literal;
+        explicit Node(Op kind) : op(kind) {}
+    };
+
+    std::vector<Buffer> buffers_;
+    std::vector<Node> nodes_;
+    std::vector<Slot> bindings_;
+    std::vector<Slot> saved_;
+    std::size_t split_ = 0;
+    Slot logits_ = 0, upstream_ = 0, dx_ = 0;
+
+    ModelProgram() = default;
+
+public:
+    std::size_t forward_count() const { return split_; }
+    std::size_t backward_count() const { return nodes_.size() - split_; }
+    std::span<const Slot> saved_slots() const { return saved_; }
+    std::size_t scatter_count() const { return std::ranges::count(nodes_, Op::Scatter, &Node::op); }
+};
+
+// Execution state is single-use. The session owns the command batch. A failed
+// run cannot be resumed (gradient writes may already have been submitted).
+class ModelFrame
+{
+    using Op = ModelProgram::Op;
+    using Node = ModelProgram::Node;
+    std::shared_ptr<const ModelProgram> plan_;
+    ComputeEngine& engine_;
+    std::vector<Tensor> values_;
+    enum class Phase
+    {
+        Ready,
+        AwaitingGradient,
+        Consumed
+    };
+    Phase phase_ = Phase::Ready;
+
+    ModelFrame(std::shared_ptr<const ModelProgram> plan, ComputeEngine& engine)
+        : plan_(std::move(plan)), engine_(engine), values_(plan_->buffers_.size())
+    {
+    }
+
+    bool compatible(std::size_t slot, const Tensor& t) const
+    {
+        if (!plan_->buffers_[slot].shape.accepts(t) || t.device() != engine_.device()) return false;
+        const auto local = engine_.import(t, Precision::F32);
+        return local && local->same_storage(t);
+    }
+
+    exstl::Result<Tensor> evaluate(const Node& node, std::span<const Tensor> args)
+    {
+        const auto shape = plan_->buffers_[node.output].shape;
+        switch (node.op)
+        {
+        case Op::Eval:
+            return engine_.eval_expr(node.spec, args, node.rows, node.cols);
+        case Op::Reduce:
+            return engine_.eval_expr_reduce(node.spec, args, node.rows, node.cols);
+        case Op::Clone:
+            return engine_.clone(args[0]);
+        case Op::Transpose:
+            return engine_.transpose(args[0]);
+        case Op::Rearrange:
+            return engine_.rearrange_3d(args[0], node.rows, node.batch, node.cols, node.inverse);
+        case Op::Gather:
+            return engine_.gather_rows(args[0], args[1]);
+        case Op::Literal:
+            return upload_span(engine_, shape.rows, shape.cols, Precision::F32, node.literal);
+        case Op::Zero:
+            return engine_.try_create_tensor(shape.rows, shape.cols, Precision::F32,
+                                             InitSpec::zero());
+        case Op::Into:
+        case Op::Scatter:
+            break;
+        }
+        EX_FAIL("model program: invalid value producer");
+    }
+
+    // Match Model's two command windows. The loss or optimizer can require
+    // its own synchronization boundary between and after these regions.
+    exstl::Result<void> run(std::size_t first, std::size_t end)
+    {
+        InferenceScope batch(engine_);
+        if (!batch.ok()) EX_FAIL(batch.error());
+        std::vector<Tensor> args;
+        std::optional<ExprSegment> region;
+        for (auto i = first; i < end; ++i)
+        {
+            const auto& node = plan_->nodes_[i];
+            if (node.begin_mode != SavedExprMode::Off &&
+                engine_.try_begin_saved_expr(node.begin_mode))
+                region.emplace(engine_.keepalive());
+            args.clear();
+            for (auto slot : node.reads)
+                args.push_back(values_[slot]);
+            auto& dst = values_[node.output];
+            if (node.op == Op::Into)
+            {
+                EX_TRY_CHECK(engine_.eval_expr_into(node.spec, args, node.rows, node.cols, dst));
+            }
+            else if (node.op == Op::Scatter)
+            {
+                EX_TRY_CHECK(engine_.scatter_add_rows(dst, args[0], args[1]));
+            }
+            else
+            {
+                EX_TRY(result, evaluate(node, args));
+                if (!plan_->buffers_[node.output].shape.accepts(*result))
+                    EX_FAIL("model program: unexpected result shape at node " + std::to_string(i));
+                dst = std::move(*result);
+            }
+            for (auto slot : node.reads)
+                if (plan_->buffers_[slot].last_use == i) values_[slot] = {};
+            if (node.ends_region && region)
+            {
+                EX_TRY_CHECK(region->end());
+                region.reset();
+            }
+        }
+        return batch.finish();
+    }
+
+public:
+    ModelFrame(const ModelFrame&) = delete;
+    ModelFrame(ModelFrame&&) = default;
+
+    static exstl::Result<ModelFrame> bind(std::shared_ptr<const ModelProgram> plan,
+                                          ComputeEngine& engine, std::span<const Tensor> bindings)
+    {
+        if (!plan || bindings.size() != plan->bindings_.size())
+            EX_FAIL("model program: binding count mismatch");
+        ModelFrame frame(plan, engine);
+        std::unordered_set<std::uintptr_t> seen;
+        for (std::size_t i = 0; i < bindings.size(); ++i)
+        {
+            const auto slot = plan->bindings_[i];
+            const auto& t = bindings[i];
+            if (!frame.compatible(slot, t))
+                EX_FAIL("model program: incompatible binding " + std::to_string(i));
+            if (!seen.insert(t.storage_id()).second) EX_FAIL("model program: aliased bindings");
+            frame.values_[slot] = t;
+        }
+        return frame;
+    }
+
+    exstl::Result<Tensor> forward()
+    {
+        NN_PROF_SCOPE("program.forward");
+        if (!plan_ || phase_ != Phase::Ready) EX_FAIL("model program: forward already executed");
+        phase_ = Phase::Consumed;
+        EX_TRY_CHECK(run(0, plan_->split_));
+        phase_ = Phase::AwaitingGradient;
+        return std::move(values_[plan_->logits_]);
+    }
+
+    exstl::Result<Tensor> backward(const Tensor& upstream)
+    {
+        NN_PROF_SCOPE("program.backward");
+        if (!plan_ || phase_ != Phase::AwaitingGradient) EX_FAIL("model program: missing forward");
+        phase_ = Phase::Consumed;
+        if (!compatible(plan_->upstream_, upstream))
+            EX_FAIL("model program: incompatible output gradient");
+        for (const auto& live : values_)
+            if (live.valid() && upstream.same_storage(live))
+                EX_FAIL("model program: output gradient aliases a live binding");
+        values_[plan_->upstream_] = upstream;
+        EX_TRY_CHECK(run(plan_->split_, plan_->nodes_.size()));
+        Tensor result = std::move(values_[plan_->dx_]);
+        values_.clear();
+        return result;
+    }
+};
+
+// Capture the DSL's device path on detached host storage. No operation is
+// submitted to the training engine. Only explicit bindings can enter the IR.
+class ModelRecorder final : public ComputeEngine, public ProgramInputs
+{
+    using Op = ModelProgram::Op;
+    using Slot = ModelProgram::Slot;
+    using Node = ModelProgram::Node;
+    using Role = ModelProgram::Role;
+    using Shape = ModelProgram::Shape;
+    ModelProgram plan_;
+    std::vector<Tensor> witnesses_;
+    // The engine NVI increments the storage epoch after an in-place call.
+    // A host write through an alias otherwise bypasses the recording backend.
+    std::vector<std::uint64_t> expected_epochs_;
+    std::unordered_map<std::uintptr_t, Slot> slots_;
+    enum class Phase
+    {
+        Init,
+        Forward,
+        Backward,
+        Sealed
+    };
+    Phase phase_ = Phase::Init;
+    SavedExprMode mode_ = SavedExprMode::Off;
+    std::size_t region_start_ = 0;
+
+    exstl::Result<Slot> resolve(const Tensor& t) const
+    {
+        const auto it = slots_.find(t.storage_id());
+        if (it == slots_.end()) EX_FAIL("model capture: unbound tensor or unclassified upload");
+        if (expected_epochs_[it->second] != t.write_epoch())
+            EX_FAIL("model capture: unrecorded write to bound storage");
+        if (!plan_.buffers_[it->second].shape.accepts(t))
+            EX_FAIL("model capture: unsupported view");
+        return it->second;
+    }
+
+    exstl::Result<Slot> declare(const Tensor& t, Role role)
+    {
+        if (!t.valid() || !t.is_cpu() || t.precision() != Precision::F32)
+            EX_FAIL("model capture: expected FP32 shape witness");
+        const Slot slot = witnesses_.size();
+        if (!slots_.emplace(t.storage_id(), slot).second)
+            EX_FAIL("model capture: duplicate storage");
+        witnesses_.push_back(t);
+        expected_epochs_.push_back(t.write_epoch());
+        plan_.buffers_.push_back({{t.rows(), t.cols()}, role});
+        if (role != Role::Temporary && role != Role::Upstream) plan_.bindings_.push_back(slot);
+        return slot;
+    }
+
+    exstl::Result<void> connect(Node& node, std::span<const Tensor> args)
+    {
+        if (phase_ != Phase::Forward && phase_ != Phase::Backward)
+            EX_FAIL("model capture: outside recording region");
+        for (const auto& t : args)
+        {
+            EX_TRY(slot, resolve(t));
+            node.reads.push_back(*slot);
+            plan_.buffers_[*slot].last_use = plan_.nodes_.size();
+        }
+        return {};
+    }
+
+    exstl::Result<Tensor> produce(Node node, std::span<const Tensor> args, Shape shape)
+    {
+        EX_TRY_CHECK(connect(node, args));
+        EX_TRY(t, try_create_tensor(shape.rows, shape.cols, Precision::F32));
+        EX_TRY(slot, declare(*t, Role::Temporary));
+        node.output = *slot;
+        plan_.nodes_.push_back(std::move(node));
+        return std::move(*t);
+    }
+
+    exstl::Result<void> update(Node node, std::span<const Tensor> args, Tensor& dst)
+    {
+        EX_TRY_CHECK(connect(node, args));
+        EX_TRY(slot, resolve(dst));
+        auto& buffer = plan_.buffers_[*slot];
+        // Attention scales Q in place. Store the destination as a read/write
+        // dependency even when the expression does not list it as a leaf.
+        const bool scratch = node.op == Op::Into && buffer.role == Role::Temporary;
+        const bool gradient = phase_ == Phase::Backward && buffer.role == Role::Gradient;
+        if (!scratch && !gradient) EX_FAIL("model capture: illegal destination for in-place write");
+        ++expected_epochs_[*slot];
+        buffer.last_use = plan_.nodes_.size();
+        node.output = *slot;
+        plan_.nodes_.push_back(std::move(node));
+        return {};
+    }
+
+public:
+    ModelRecorder() : ComputeEngine(kHostDomain) {}
+    // Select the device DSL lowering. Host shape witnesses never escape
+    // capture and each operand must resolve to a declared slot.
+    Device device() const noexcept override { return Device::GPU; }
+    // Suppress real batch management while visiting the detached model.
+    bool batch_active() const noexcept override { return true; }
+
+    // Preserve the caller's eligible expression intervals and reduction policy.
+    // The target engine still decides whether it can fuse each interval.
+    bool try_begin_saved_expr(SavedExprMode mode) override
+    {
+        if (phase_ != Phase::Forward || mode_ != SavedExprMode::Off || mode == SavedExprMode::Off)
+            return false;
+        region_start_ = plan_.nodes_.size();
+        mode_ = mode;
+        return true;
+    }
+
+    exstl::Result<void> end_expr() override
+    {
+        if (mode_ == SavedExprMode::Off) EX_FAIL("model capture: missing saved expression region");
+        const auto mode = std::exchange(mode_, SavedExprMode::Off);
+        if (region_start_ == plan_.nodes_.size()) return {};
+        for (auto i = region_start_; i < plan_.nodes_.size(); ++i)
+        {
+            const auto op = plan_.nodes_[i].op;
+            if (op != Op::Eval && op != Op::Reduce)
+                EX_FAIL("model capture: non-expression inside a saved region");
+        }
+        plan_.nodes_[region_start_].begin_mode = mode;
+        plan_.nodes_.back().ends_region = true;
+        return {};
+    }
+
+    exstl::Result<void> begin(const Tensor& input, std::span<const TensorRef> parameters,
+                              std::span<const TensorRef> gradients)
+    {
+        if (phase_ != Phase::Init || parameters.size() != gradients.size())
+            EX_FAIL("model capture: invalid recording start");
+        EX_TRY_CHECK(declare(input, Role::Input));
+        for (auto p : parameters)
+            EX_TRY_CHECK(declare(p.get(), Role::Parameter));
+        for (auto g : gradients)
+            EX_TRY_CHECK(declare(g.get(), Role::Gradient));
+        phase_ = Phase::Forward;
+        return {};
+    }
+
+    exstl::Result<Tensor> split(const Tensor& logits)
+    {
+        if (phase_ != Phase::Forward || mode_ != SavedExprMode::Off)
+            EX_FAIL("model capture: incomplete forward region");
+        EX_TRY(slot, resolve(logits));
+        if (plan_.buffers_[*slot].role != Role::Temporary)
+            EX_FAIL("model capture: logits must have independent storage");
+        plan_.split_ = plan_.nodes_.size();
+        plan_.logits_ = *slot;
+        EX_TRY(grad, try_create_tensor(logits.rows(), logits.cols(), Precision::F32));
+        EX_TRY(upstream, declare(*grad, Role::Upstream));
+        plan_.upstream_ = *upstream;
+        phase_ = Phase::Backward;
+        return std::move(*grad);
+    }
+
+    exstl::Result<std::shared_ptr<const ModelProgram>> seal(const Tensor& dx)
+    {
+        if (phase_ != Phase::Backward || plan_.backward_count() == 0)
+            EX_FAIL("model capture: missing backward region");
+        EX_TRY(slot, resolve(dx));
+        for (const auto& t : witnesses_)
+            EX_TRY_CHECK(resolve(t));
+        plan_.dx_ = *slot;
+        // Loss may overwrite logits. Save the final forward version of each
+        // other slot once, including temporaries updated in place.
+        if (plan_.buffers_[plan_.logits_].last_use >= plan_.split_)
+            EX_FAIL("model capture: backward requires overwritten logits");
+        plan_.buffers_[plan_.dx_].last_use = plan_.nodes_.size();
+        std::vector<bool> saved(plan_.buffers_.size());
+        for (std::size_t i = 0; i < plan_.split_; ++i)
+        {
+            const auto out = plan_.nodes_[i].output;
+            if (plan_.buffers_[out].last_use >= plan_.split_ && !saved[out])
+            {
+                saved[out] = true;
+                plan_.saved_.push_back(out);
+            }
+        }
+        phase_ = Phase::Sealed;
+        return std::make_shared<const ModelProgram>(std::move(plan_));
+    }
+
+    exstl::Result<Tensor> stream(std::size_t rows, std::size_t copies, std::size_t cols) override
+    {
+        if ((phase_ != Phase::Forward && phase_ != Phase::Backward) || !copies || !rows || !cols ||
+            copies > std::numeric_limits<std::size_t>::max() / rows / cols)
+            EX_FAIL("model capture: invalid stream layout");
+        // A backward mask rebuild and all heads with the same layout share
+        // one per-frame upload. Keep the binding live through its last use.
+        for (const auto& stream : streams_)
+            if (stream.rows == rows && stream.copies == copies && stream.cols == cols)
+                return witnesses_[stream.slot];
+        EX_TRY(t, try_create_tensor(1, rows * copies * cols, Precision::F32));
+        EX_TRY(slot, declare(*t, Role::Stream));
+        streams_.push_back({rows, copies, cols, *slot});
+        return std::move(*t);
+    }
+
+    exstl::Result<Tensor> literal(std::size_t rows, std::size_t cols,
+                                  std::span<const Scalar> values) override
+    {
+        if (!rows || !cols || values.size() / cols != rows || values.size() % cols)
+            EX_FAIL("model capture: literal size mismatch");
+        Node node(Op::Literal);
+        node.literal.assign(values.begin(), values.end());
+        return produce(std::move(node), {}, {rows, cols});
+    }
+
+    struct Stream
+    { std::size_t rows, copies, cols, slot; };
+    std::span<const Stream> streams() const { return streams_; }
+
+private:
+    std::vector<Stream> streams_;
+    exstl::Result<Tensor> create_tensor_impl(std::size_t rows, std::size_t cols,
+                                             Precision p) override
+    {
+        if (p != Precision::F32) EX_FAIL("model capture: FP32 required");
+        return detail::TensorAccess::cpu(rows, cols);
+    }
+
+    exstl::Result<Tensor> from_matrix_impl(const Matrix& m, Precision p) override
+    {
+        if (phase_ != Phase::Init) EX_FAIL("model capture: unexpected host import");
+        return create_tensor_impl(m.rows(), m.cols(), p);
+    }
+
+    exstl::Result<void> zero_impl(Tensor& dst) override
+    {
+        if (phase_ == Phase::Init) return {};
+        if (phase_ == Phase::Sealed) EX_FAIL("model capture: recording already sealed");
+        if (slots_.contains(dst.storage_id())) EX_FAIL("model capture: zero of an existing slot");
+        EX_TRY(slot, declare(dst, Role::Temporary));
+        ++expected_epochs_[*slot];
+        Node node(Op::Zero);
+        node.output = *slot;
+        plan_.nodes_.push_back(std::move(node));
+        return {};
+    }
+
+    exstl::Result<Tensor> clone_impl(const Tensor& x) override
+    { return produce(Node(Op::Clone), {&x, 1}, {x.rows(), x.cols()}); }
+
+    exstl::Result<Tensor> transpose_impl(const Tensor& x) override
+    { return produce(Node(Op::Transpose), {&x, 1}, {x.cols(), x.rows()}); }
+
+    exstl::Result<Tensor> rearrange_3d_impl(const Tensor& x, std::size_t m, std::size_t b,
+                                            std::size_t n, bool inverse) override
+    {
+        Node node(Op::Rearrange);
+        node.rows = m;
+        node.batch = b;
+        node.cols = n;
+        node.inverse = inverse;
+        return produce(std::move(node), {&x, 1}, inverse ? Shape{m, b * n} : Shape{b * m, n});
+    }
+
+    exstl::Result<Tensor> gather_rows_impl(const Tensor& table, const Tensor& indices) override
+    {
+        const Tensor args[] = {table, indices};
+        return produce(Node(Op::Gather), args, {indices.size(), table.cols()});
+    }
+
+    exstl::Result<void> scatter_add_rows_impl(Tensor& dst, const Tensor& indices,
+                                              const Tensor& grad) override
+    {
+        const Tensor args[] = {indices, grad};
+        return update(Node(Op::Scatter), args, dst);
+    }
+
+    static Node expression(Op op, const ExprSpec& spec, std::size_t rows, std::size_t cols)
+    {
+        Node node(op);
+        node.spec = spec;
+        node.rows = rows;
+        node.cols = cols;
+        return node;
+    }
+
+    exstl::Result<Tensor> eval_expr_impl(const ExprSpec& spec, std::span<const Tensor> inputs,
+                                         std::size_t rows, std::size_t cols, Precision p) override
+    {
+        if (p != Precision::F32) EX_FAIL("model capture: FP32 expression required");
+        return produce(expression(Op::Eval, spec, rows, cols), inputs, {rows, cols});
+    }
+
+    exstl::Result<Tensor> eval_expr_reduce_impl(const ExprSpec& spec,
+                                                std::span<const Tensor> inputs, std::size_t rows,
+                                                std::size_t cols, Precision p) override
+    {
+        const auto axis = expr_spec_reduce_axis(spec);
+        if (p != Precision::F32 || axis < 0) EX_FAIL("model capture: invalid reduction");
+        return produce(expression(Op::Reduce, spec, rows, cols), inputs,
+                       {axis == 0 ? rows : 1, axis == 1 ? cols : 1});
+    }
+
+    exstl::Result<void> eval_expr_into_impl(const ExprSpec& spec, std::span<const Tensor> inputs,
+                                            std::size_t rows, std::size_t cols,
+                                            Tensor& out) override
+    { return update(expression(Op::Into, spec, rows, cols), inputs, out); }
+
+
+    // Operations outside the certified surface fail at capture time.
+    exstl::Result<void> begin_batch() override
+    { EX_FAIL("model capture: unsupported begin_batch"); }
+    exstl::Result<void> end_batch() override { EX_FAIL("model capture: unsupported end_batch"); }
+    exstl::Result<void> begin_expr() override { EX_FAIL("model capture: unsupported begin_expr"); }
+    exstl::Result<Matrix> to_matrix(const Tensor&, Precision) override
+    { EX_FAIL("model capture: unsupported to_matrix"); }
+    exstl::Result<void> copy_from_impl(Tensor&, const Matrix&, bool) override
+    { EX_FAIL("model capture: unsupported copy_from"); }
+    exstl::Result<Tensor> slice_rows_impl(const Tensor&, std::size_t, std::size_t) override
+    { EX_FAIL("model capture: unsupported slice_rows"); }
+    exstl::Result<void> insert_rows_impl(Tensor&, std::size_t, const Tensor&) override
+    { EX_FAIL("model capture: unsupported insert_rows"); }
+    exstl::Result<Tensor> im2col_impl(const Tensor&, std::size_t, std::size_t, std::size_t,
+                                      std::size_t, std::size_t, std::size_t, std::size_t,
+                                      std::size_t) override
+    { EX_FAIL("model capture: unsupported im2col"); }
+    exstl::Result<Tensor> col2im_impl(const Tensor&, std::size_t, std::size_t, std::size_t,
+                                      std::size_t, std::size_t, std::size_t, std::size_t,
+                                      std::size_t) override
+    { EX_FAIL("model capture: unsupported col2im"); }
+    exstl::Result<Tensor> matmul_impl(const Tensor&, const Tensor&, bool, bool, Precision) override
+    { EX_FAIL("model capture: unsupported matmul"); }
+    exstl::Result<Tensor> batched_matmul_impl(const Tensor&, const Tensor&, std::size_t, bool, bool,
+                                              Scalar, Precision) override
+    { EX_FAIL("model capture: unsupported batched_matmul"); }
+    exstl::Result<Tensor> matmul_with_bias_impl(const Tensor&, const Tensor&, const Tensor&, bool,
+                                                bool, Precision) override
+    { EX_FAIL("model capture: unsupported matmul_with_bias"); }
+    exstl::Result<void> add_inplace_impl(Tensor&, const Tensor&) override
+    { EX_FAIL("model capture: unsupported add_inplace"); }
+    exstl::Result<void> scale_inplace_impl(Tensor&, Scalar) override
+    { EX_FAIL("model capture: unsupported scale_inplace"); }
+    exstl::Result<Tensor> scan_prefix_outer_impl(const Tensor&, const Tensor&, const Tensor&,
+                                                 const Tensor&, const Tensor&, const Tensor&, bool,
+                                                 std::size_t, std::size_t, bool, const Tensor&,
+                                                 bool, Precision) override
+    { EX_FAIL("model capture: unsupported scan_prefix_outer"); }
+    exstl::Result<Tensor> scan_suffix_outer_impl(const Tensor&, const Tensor&, const Tensor&,
+                                                 std::size_t, std::size_t, bool, const Tensor&,
+                                                 bool, Precision) override
+    { EX_FAIL("model capture: unsupported scan_suffix_outer"); }
+    exstl::Result<Tensor> outer_col_impl(const Tensor&, const Tensor&, const Tensor&, std::size_t,
+                                         bool, Precision) override
+    { EX_FAIL("model capture: unsupported outer_col"); }
+    exstl::Result<Tensor> row_reduce_sum_impl(const Tensor&, Precision) override
+    { EX_FAIL("model capture: unsupported row_reduce_sum"); }
+    exstl::Result<Tensor> col_reduce_sum_impl(const Tensor&, Precision) override
+    { EX_FAIL("model capture: unsupported col_reduce_sum"); }
+    exstl::Result<Tensor> col_reduce_max_impl(const Tensor&, Precision) override
+    { EX_FAIL("model capture: unsupported col_reduce_max"); }
+    exstl::Result<Tensor> grouped_reduce_sum_impl(const Tensor&, std::size_t, std::size_t,
+                                                  Precision) override
+    { EX_FAIL("model capture: unsupported grouped_reduce_sum"); }
+    exstl::Result<Tensor> grouped_reduce_max_impl(const Tensor&, std::size_t, std::size_t,
+                                                  Precision) override
+    { EX_FAIL("model capture: unsupported grouped_reduce_max"); }
+};
+} // namespace nn
