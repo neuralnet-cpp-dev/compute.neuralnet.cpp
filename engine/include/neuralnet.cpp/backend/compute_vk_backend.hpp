@@ -696,6 +696,7 @@ private:
     {
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;  // 创建即为 unsignaled
+        std::uint64_t recording = 0;
         std::vector<VkDescriptorSet> desc_sets;  // 本帧使用的描述符集
         bool in_flight = false;                  // 已提交、fence 尚未被等待
         TsCursor ts;                             // 设备侧计时块（NN_PROFILE）

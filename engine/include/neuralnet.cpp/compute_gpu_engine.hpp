@@ -106,9 +106,10 @@ private:
     {
         Tensor value;
         std::uint64_t recording = 0;
+        std::size_t frame = 0;
     };
-    using Ring = std::vector<std::vector<ScratchSlot>>;
-    std::map<std::weak_ptr<const ModelProgram>, Ring, std::owner_less<>> program_scratch_;
+    using Slots = std::vector<ScratchSlot>;
+    std::map<std::weak_ptr<const ModelProgram>, Slots, std::owner_less<>> program_scratch_;
     std::size_t scratch_hits_ = 0, scratch_allocations_ = 0;
 
     void retire_programs_()
@@ -121,14 +122,12 @@ private:
         std::size_t rows, std::size_t cols) override
     {
         if (!backend_->in_batch() || fused::recording_graph()) return Tensor{};
-        auto& ring = program_scratch_[program];
-        const auto index = backend_->recording_slot();
-        if (ring.size() <= index) ring.resize(index + 1);
-        auto& slots = ring[index];
+        auto& slots = program_scratch_[program];
         if (slots.size() <= slot) slots.resize(slot + 1);
         auto& entry = slots[slot];
-        // Two executions inside one outer batch have no intervening fence.
-        if (entry.recording == backend_->recording_serial()) return Tensor{};
+        // One cached copy per layout slot. If still busy, use the transient
+        // path without waiting, polling Vulkan, or growing another ring.
+        if (!backend_->scratch_available(entry.frame, entry.recording)) return Tensor{};
         if (!entry.value.valid())
         {
             EX_TRY(value, try_create_tensor(rows, cols, Precision::F32));
@@ -141,6 +140,7 @@ private:
                 EX_FAIL("program scratch: inconsistent slot layout");
             ++scratch_hits_;
         }
+        entry.frame = backend_->recording_slot();
         entry.recording = backend_->recording_serial();
         return entry.value;
     }

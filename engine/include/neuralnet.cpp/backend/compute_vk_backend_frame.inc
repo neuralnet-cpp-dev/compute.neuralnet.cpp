@@ -18,10 +18,15 @@
 [[nodiscard]] bool in_batch() const noexcept
 { return batch_mode_; }
 
-// Only valid during recording, after the ring slot's previous fence was reaped.
-// A flush starts another recording just like an explicit begin_batch.
+// A recording can reuse a slot only after reap_frame has observed its
+// fence. A different serial on that ring position implies a completed reap.
 [[nodiscard]] std::size_t recording_slot() const noexcept { return batch_frame_; }
 [[nodiscard]] std::uint64_t recording_serial() const noexcept { return recording_serial_; }
+[[nodiscard]] bool scratch_available(std::size_t slot, std::uint64_t serial) const noexcept
+{
+    const auto& previous = frames_[slot];
+    return serial != recording_serial_ && (!previous.in_flight || previous.recording != serial);
+}
 
 // ── 取下一帧并开始录制（begin_batch / flush_batch 共用）──────────
 // 环槽复用前等待：该帧若仍在飞行，等其 fence（这是唯一的常规等待点；
@@ -48,7 +53,7 @@
     EX_TRY_CHECK(r);
     batch_cmd_ = f.cmd;
     batch_frame_ = i;
-    ++recording_serial_;
+    f.recording = ++recording_serial_;
     last_active_frame_ = i;
     batch_has_ops_ = false;
     batch_mode_ = true;

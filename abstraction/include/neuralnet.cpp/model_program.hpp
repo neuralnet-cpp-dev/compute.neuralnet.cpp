@@ -181,9 +181,8 @@ private:
                 live += bytes;
                 workspace_.peak_live_bytes = std::max(workspace_.peak_live_bytes, live);
                 expired[last] += bytes;
-                const bool crosses_split = i < split_ && last >= split_;
                 if (scratch_ != Scratch::Separate && direct && !life[slot].pinned &&
-                    can_overwrite(node) && !(scratch_ == Scratch::FrameLocal && crosses_split))
+                    can_overwrite(node))
                 {
                     auto& free = available[{rows, cols}];
                     if (!free.empty())
@@ -196,8 +195,15 @@ private:
                     }
                     else if (scratch_ == Scratch::FrameLocal)
                     {
-                        dst.frame_slot = workspace_.frame_slots++;
-                        workspace_.frame_bytes += bytes;
+                        dst.frame_slot = slot; // Candidate, renumber after all uses are known.
+                    }
+                    // A saved activation can inherit an earlier temporary. Keep
+                    // the reuse, but make the whole chain invocation-local.
+                    if (scratch_ == Scratch::FrameLocal && i < split_ && last >= split_)
+                    {
+                        auto root = slot;
+                        while (buffers_[root].reuse_from) root = *buffers_[root].reuse_from;
+                        buffers_[root].frame_slot.reset();
                     }
                     retire[last].push_back(slot);
                 }
@@ -210,6 +216,12 @@ private:
             }
             // Never hold dead forward buffers across a user loss callback.
             if (i + 1 == split_) available.clear();
+        }
+        for (auto& buffer : buffers_)
+        {
+            if (!buffer.frame_slot) continue;
+            buffer.frame_slot = workspace_.frame_slots++;
+            workspace_.frame_bytes += buffer.shape.rows * buffer.shape.cols * sizeof(Scalar);
         }
     }
 

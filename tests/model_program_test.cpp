@@ -92,6 +92,14 @@ int main()
             auto frame = EX_UNWRAP(nn::ModelFrame::bind(kernel, *engine, {&input, 1}));
             auto result = EX_UNWRAP(frame.execute());
             if (result[0].same_storage(input)) return 27;
+            // Synchronous readback outside a batch does not necessarily retire
+            // the backend's frame records. Drain them through the batch path.
+            if (policy == Scratch::FrameLocal)
+            {
+                EX_UNWRAP(engine->begin_batch());
+                (void)EX_UNWRAP(nn::download_vector(*engine, result[0]));
+                EX_UNWRAP(engine->end_batch());
+            }
             if (step == 0) old = result[0];
             input = std::move(result[0]);
         }
@@ -102,7 +110,7 @@ int main()
 #ifdef NN_TEST_GPU
         if (policy == Scratch::FrameLocal)
         {
-            if (engine->pool_stats().find("scratch{plans=1 allocations=12 hits=12}") == std::string::npos)
+            if (engine->pool_stats().find("scratch{plans=1 allocations=2 hits=22}") == std::string::npos)
                 return 34;
             // The second execution cannot claim the same slots before submission.
             EX_UNWRAP(engine->begin_batch());
@@ -113,7 +121,7 @@ int main()
                 input = std::move(output.front());
             }
             EX_UNWRAP(engine->end_batch());
-            if (engine->pool_stats().find("allocations=12 hits=14}") == std::string::npos) return 35;
+            if (engine->pool_stats().find("allocations=2 hits=24}") == std::string::npos) return 35;
             if (EX_UNWRAP(nn::download_vector(*engine, input))[0] != 0x1p70f) return 36;
             kernel.reset();
             EX_UNWRAP(engine->release_idle_pool_blocks());
@@ -141,17 +149,22 @@ int main()
         if (EX_UNWRAP(nn::download_vector(*engine, result[0])) != std::vector<float>{2, 6}) return 31;
         if (EX_UNWRAP(nn::download_vector(*engine, result[1])) != std::vector<float>{8, 24}) return 32;
     }
-    // Saved forward tensors survive arbitrary batches between the two windows.
+    // Two reuse chains alternate. Only the chain ending in a saved activation
+    // must be private to this invocation, even when it started much earlier.
     {
         auto rec = std::make_shared<nn::ModelRecorder>(Scratch::FrameLocal);
         auto x = rec->create_tensor(2, 1);
         EX_UNWRAP(rec->begin(x, {}, {}));
-        auto saved = twice(*rec, x);
+        auto a = twice(*rec, x);
+        auto b = twice(*rec, a);
+        auto c = twice(*rec, b);
+        auto d = twice(*rec, c);
+        auto saved = twice(*rec, d);
         auto logits = twice(*rec, saved);
         auto grad = EX_UNWRAP(rec->split(logits));
         auto dx = EX_UNWRAP(nn::dsl::compute(*rec, nn::dsl::leaf(saved) + nn::dsl::leaf(grad), 2, 1));
         auto graph = EX_UNWRAP(rec->seal(dx));
-        if (graph->workspace().frame_slots) return 38;
+        if (graph->workspace().frame_slots != 1 || graph->workspace().reuses != 3) return 38;
         constexpr std::array<float, 2> numbers{1, 3};
         auto input = EX_UNWRAP(nn::upload_span(*engine, 2, 1, nn::Precision::F32, numbers));
         auto first = EX_UNWRAP(nn::ModelFrame::bind(graph, *engine, {&input, 1}));
@@ -162,7 +175,7 @@ int main()
             (void)EX_UNWRAP(next.forward());
         }
         auto result = EX_UNWRAP(first.backward(output));
-        if (EX_UNWRAP(nn::download_vector(*engine, result)) != std::vector<float>{6, 18}) return 39;
+        if (EX_UNWRAP(nn::download_vector(*engine, result)) != std::vector<float>{96, 288}) return 39;
     }
     auto capture = std::make_shared<nn::ModelRecorder>();
     auto ids = capture->create_tensor(3, 1);
