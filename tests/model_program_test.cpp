@@ -220,5 +220,23 @@ int main()
     if (frame.backward(w)) return 8;
     if (EX_UNWRAP(nn::download_vector(*engine, g)) != std::vector<float>{6, 8, 7, 10, 5, 6})
         return 9;
+    // Two contributions to the same row in different workgroups. Adding
+    // the small value to the existing gradient first would round it away.
+    constexpr std::size_t width = 257;
+    std::array<float, width> initial;
+    initial.fill(1.f);
+    std::array<float, 3 * width> contributions{};
+    for (std::size_t i = 0; i < width; ++i)
+    {
+        contributions[i] = -1.f;
+        contributions[2 * width + i] = 0x1p-25f;
+    }
+    constexpr std::array<float, 3> rows{0, 1, 0};
+    auto dst = EX_UNWRAP(nn::upload_span(*engine, 1, width, nn::Precision::F32, initial));
+    auto indices = EX_UNWRAP(nn::upload_span(*engine, 3, 1, nn::Precision::F32, rows));
+    auto values = EX_UNWRAP(nn::upload_span(*engine, 3, width, nn::Precision::F32, contributions));
+    EX_UNWRAP(engine->scatter_add_rows(dst, indices, values));
+    if (EX_UNWRAP(nn::download_vector(*engine, dst)) != std::vector<float>(width, 0x1p-25f))
+        return 40;
     return 0;
 }

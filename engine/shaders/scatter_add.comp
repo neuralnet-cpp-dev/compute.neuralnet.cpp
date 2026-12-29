@@ -8,16 +8,9 @@
 //
 //   dst[indices[i]][d] += grad[i][d]
 //
-// 使用 CAS 循环实现 float atomicAdd，兼容所有 Vulkan 设备。
-// 越界索引被跳过（不修改 dst）。
-//
-// ⚠ 已知确定性偏差（见 docs/contributors/pitfalls.md 坑 19）：
-//   CAS 循环的执行顺序取决于 GPU 调度，同一行多个梯度值的累加顺序
-//   跨 run 不一致 → 浮点舍入结果有 ~1e-7 相对误差的 run 间抖动。
-//   这是铁律 8（确定性）的**已文档化例外**：偏差仅为舍入噪声，被
-//   优化器噪声吸收，不影响训练稳定性；CPU 参考路径（CpuEngine::
-//   scatter_add_rows）保持顺序累加、逐字节确定。若未来需要 GPU 路径
-//   也逐字节可复现，需改为"排序 + 顺序累加"或"分桶 + 确定性归约"。
+// 短 FP32 索引表用首次命中的线程按输入顺序累加，包含 dst 的旧值。
+// 长表及打包 half 使用 CAS。重复行的 CAS 顺序受 GPU 调度影响，
+// 可能出现浮点舍入差异（docs/contributors/pitfalls.md §4.9）。
 //
 // 绑定布局：
 //   binding 0: dst (readwrite, coherent — float 数据以 uint 存储用于原子操作)
@@ -119,6 +112,20 @@ void main()
 #if defined(NN_SHADER_F16)
     atomicAddHalf(row_idx * D + d, float(grad[flat_idx]));
 #else
+    // Bound the duplicate search to two 32-row tiles. Each (row, column)
+    // has a single writer even when indices span multiple workgroups.
+    if (num <= 64u)
+    {
+        for (uint j = 0u; j < i; ++j)
+            if (uint(indices[j]) == row_idx) return;
+
+        const uint offset = row_idx * D + d;
+        precise float sum = uintBitsToFloat(dst[offset]);
+        for (uint j = i; j < num; ++j)
+            if (uint(indices[j]) == row_idx) sum += grad[j * D + d];
+        dst[offset] = floatBitsToUint(sum);
+        return;
+    }
     atomicAddFloat(row_idx * D + d, grad[flat_idx]);
 #endif
 }
