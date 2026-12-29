@@ -182,6 +182,19 @@ private:
     mutable std::size_t c_blocks_created_ = 0;
     mutable std::size_t c_blocks_released_ = 0;
     mutable double c_vkalloc_ms_ = 0.0;
+    VkDeviceSize active_bytes_ = 0;
+    VkDeviceSize peak_bytes_ = 0;
+    VkDeviceSize allocated_total_ = 0;
+
+    // Called under mutex_ only after a successful suballocation. Pending
+    // command frames remain charged until deferred destruction calls free().
+    void track_allocation(SuballocKey key, VkDeviceSize bytes)
+    {
+        active_allocs_[key] = bytes;
+        allocated_total_ += bytes;
+        active_bytes_ += bytes;
+        peak_bytes_ = std::max(peak_bytes_, active_bytes_);
+    }
 
     // 空闲区查找：best-fit（P3 抗碎片）。
     // 在候选块内选"对齐后剩余碎片最小 && 对齐 padding 不超预算"的空闲区。
@@ -362,7 +375,7 @@ public:
             {
                 block.allocation_count++;
                 block.last_alloc_epoch = release_epoch_;
-                active_allocs_[{block.memory, best->first}] = alloc_size;
+                track_allocation({block.memory, best->first}, alloc_size);
                 return Allocation{block.memory, best->first, alloc_size, block.property_flags};
             }
         }
@@ -377,7 +390,7 @@ public:
         VkMemoryPropertyFlags flags = new_block->property_flags;
         new_block->allocation_count++;
         new_block->last_alloc_epoch = release_epoch_;
-        active_allocs_[{mem, best->first}] = alloc_size;
+        track_allocation({mem, best->first}, alloc_size);
         blocks_.push_back(std::move(new_block));
 
         return Allocation{mem, best->first, alloc_size, flags};
@@ -428,6 +441,7 @@ public:
             }
 
             block.allocation_count--;
+            active_bytes_ -= active_it->second;
             active_allocs_.erase(active_it);
             return;
         }
@@ -477,6 +491,8 @@ public:
         VkDeviceSize host_bytes = 0; // HOST_VISIBLE 块（host RAM，offload/staging 用）
 
         // 池账本计数器（诊断，见 MemoryPool::c_* 注释）
+        VkDeviceSize allocated_total = 0; // sum of all successful requests in bytes
+        VkDeviceSize peak_bytes = 0; // high-water mark of live suballocations
         std::size_t c_alloc_calls = 0;
         std::size_t c_free_calls = 0;
         std::size_t c_block_scans = 0;
@@ -504,6 +520,8 @@ public:
             s += " blk_new/free=" + std::to_string(c_blocks_created) + "/" +
                  std::to_string(c_blocks_released);
             s += " vkalloc=" + std::to_string(vkalloc_ms) + "ms";
+            s += " peak_bytes=" + std::to_string(peak_bytes);
+            s += " total_bytes=" + std::to_string(allocated_total);
             return s;
         }
     };
@@ -513,6 +531,8 @@ public:
         std::lock_guard lock(mutex_);
         PoolStats s;
         s.block_count = blocks_.size();
+        s.peak_bytes = peak_bytes_;
+        s.allocated_total = allocated_total_;
         s.c_alloc_calls = c_alloc_calls_;
         s.c_free_calls = c_free_calls_;
         s.c_block_scans = c_block_scans_;

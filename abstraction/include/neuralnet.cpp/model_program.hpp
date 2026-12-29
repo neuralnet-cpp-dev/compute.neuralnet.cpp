@@ -5,7 +5,9 @@
 #include <cmath>
 #include <algorithm>
 #include <limits>
+#include <map>
 #include <optional>
+#include <ranges>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -20,6 +22,16 @@ class ModelProgram
 {
     friend class ModelRecorder;
     friend class ModelFrame;
+public:
+    enum class Scratch { Separate, Reuse };
+    struct Workspace
+    {
+        std::size_t peak_live_bytes = 0;
+        std::size_t reused_bytes = 0;
+        std::size_t reuses = 0;
+    };
+
+private:
     using Slot = std::size_t;
     enum class Op
     {
@@ -62,6 +74,8 @@ class ModelProgram
         Shape shape;
         Role role;
         std::size_t last_use = 0;
+        std::optional<Slot> reuse_from = {};
+        bool retained = false;
     };
 
     struct Node
@@ -90,9 +104,110 @@ class ModelProgram
     std::size_t split_ = 0;
     Slot logits_ = 0, upstream_ = 0, dx_ = 0;
 
+    Scratch scratch_ = Scratch::Reuse;
+    Workspace workspace_;
+
+    // Only direct expression writes have an exact destination contract.
+    // Deferred regions may materialize later or elide an intermediate entirely.
+    static bool can_overwrite(const Node& node)
+    {
+        if (node.spec.fold || !node.spec.extras.empty()) return false;
+        return node.op == Op::Reduce ||
+               (node.op == Op::Eval && expr_spec_reduce_axis(node.spec) == -1);
+    }
+
+    struct Lifetime
+    {
+        std::size_t end;
+        bool pinned = false;
+    };
+
+    std::vector<Lifetime> lifetimes() const
+    {
+        std::vector<Lifetime> life;
+        life.reserve(buffers_.size());
+        for (const auto& buffer : buffers_) life.push_back({buffer.last_use});
+        // Recorder views are distinct witnesses. Pin their source even if the
+        // current backend copies on reshape. Also pin every escaping result.
+        for (auto slot : results_) life[slot].pinned = true;
+        if (!kernel_)
+        {
+            life[logits_] = {split_ - 1, true};
+            life[dx_].pinned = true;
+        }
+        for (const auto& node : std::views::reverse(nodes_))
+        {
+            if (node.op != Op::View) continue;
+            auto& source = life[node.reads.front()];
+            source.pinned = true;
+            source.end = std::max(source.end, life[node.output].end);
+        }
+        return life;
+    }
+
+    // The sealed plan stores slot numbers only. Each invocation retains its
+    // own tensors, so two frames never compete for an in-flight allocation.
+    void plan_workspace()
+    {
+        const auto life = lifetimes();
+        using Layout = std::pair<std::size_t, std::size_t>;
+        std::map<Layout, std::vector<Slot>> available;
+        std::vector<std::vector<Slot>> retire(nodes_.size() + 1);
+        std::vector<std::size_t> expired(nodes_.size() + 1);
+        std::size_t live = 0;
+        bool deferred = false;
+        for (std::size_t i = 0; i < nodes_.size(); ++i)
+        {
+            const auto& node = nodes_[i];
+            const auto slot = node.output;
+            auto& dst = buffers_[slot];
+            deferred |= node.begin_local || node.begin_mode != SavedExprMode::Off;
+            const bool direct = !deferred;
+            if (node.ends_region) deferred = false;
+
+            // A producer and its last input overlap at the dispatch. Retire
+            // AFTER dispatch, even for a repeated operand or a write-only op.
+            const bool produces = dst.role == Role::Temporary && node.op != Op::View &&
+                                  node.op != Op::Into && node.op != Op::Scatter && node.op != Op::Clear;
+            if (produces)
+            {
+                const auto [rows, cols] = dst.shape;
+                const auto bytes = rows * cols * sizeof(Scalar);
+                const auto last = std::max(i, life[slot].end);
+                live += bytes;
+                workspace_.peak_live_bytes = std::max(workspace_.peak_live_bytes, live);
+                expired[last] += bytes;
+                if (scratch_ == Scratch::Reuse && direct && !life[slot].pinned &&
+                    can_overwrite(node))
+                {
+                    auto& free = available[{rows, cols}];
+                    if (!free.empty())
+                    {
+                        dst.reuse_from = free.back();
+                        buffers_[free.back()].retained = true;
+                        free.pop_back();
+                        ++workspace_.reuses;
+                        workspace_.reused_bytes += bytes;
+                    }
+                    retire[last].push_back(slot);
+                }
+            }
+            live -= expired[i];
+            for (auto dead : retire[i])
+            {
+                const auto shape = buffers_[dead].shape;
+                available[{shape.rows, shape.cols}].push_back(dead);
+            }
+            // Never hold dead forward buffers across a user loss callback.
+            if (i + 1 == split_) available.clear();
+        }
+    }
+
     ModelProgram() = default;
 
 public:
+    const Workspace& workspace() const noexcept { return workspace_; }
+    Scratch scratch_policy() const noexcept { return scratch_; }
     std::size_t forward_count() const { return split_; }
     std::size_t node_count() const { return nodes_.size(); }
     std::pair<std::size_t, std::size_t> output_shape() const
@@ -134,6 +249,18 @@ class ModelFrame
         if (!plan_->buffers_[slot].shape.accepts(t) || t.device() != engine_.device()) return false;
         const auto local = engine_.import(t, Precision::F32);
         return local && local->same_storage(t);
+    }
+
+    exstl::Result<void> write_expression(const Node& node, std::span<const Tensor> args, Tensor& dst)
+    {
+        if (node.op == Op::Reduce)
+            return engine_.eval_expr_reduce_into(node.spec, args, node.rows, node.cols, dst);
+        if (node.arguments.empty())
+            return engine_.eval_expr_into(node.spec, args, node.rows, node.cols, dst);
+
+        auto spec = node.spec;
+        for (const auto& [index, arg] : node.arguments) spec.rparams[index] = scalars_[arg];
+        return engine_.eval_expr_into(spec, args, node.rows, node.cols, dst);
     }
 
     exstl::Result<Tensor> evaluate(const Node& node, std::span<const Tensor> args)
@@ -192,22 +319,15 @@ class ModelFrame
             for (auto slot : node.reads)
                 args.push_back(values_[slot]);
             auto& dst = values_[node.output];
+            const auto donor = plan_->buffers_[node.output].reuse_from;
             if (node.op == Op::Clear)
             {
                 EX_TRY_CHECK(engine_.zero(dst));
             }
-            else if (node.op == Op::Into)
+            else if (node.op == Op::Into || (donor && (node.op == Op::Eval || node.op == Op::Reduce)))
             {
-                if (node.arguments.empty())
-                {
-                    EX_TRY_CHECK(engine_.eval_expr_into(node.spec, args, node.rows, node.cols, dst));
-                }
-                else
-                {
-                    auto spec = node.spec;
-                    for (const auto& [index, arg] : node.arguments) spec.rparams[index] = scalars_[arg];
-                    EX_TRY_CHECK(engine_.eval_expr_into(spec, args, node.rows, node.cols, dst));
-                }
+                if (node.op != Op::Into) dst = std::move(values_[*donor]);
+                EX_TRY_CHECK(write_expression(node, args, dst));
             }
             else if (node.op == Op::Scatter)
             {
@@ -221,7 +341,10 @@ class ModelFrame
                 dst = std::move(*result);
             }
             for (auto slot : node.reads)
-                if (plan_->buffers_[slot].last_use == i) values_[slot] = {};
+            {
+                const auto& buffer = plan_->buffers_[slot];
+                if (buffer.last_use == i && !buffer.retained) values_[slot] = {};
+            }
             if (node.ends_region && region)
             {
                 EX_TRY_CHECK(region->end());
@@ -410,7 +533,11 @@ class ModelRecorder final : public ComputeEngine, public ProgramInputs
     }
 
 public:
-    ModelRecorder() : ComputeEngine(kHostDomain) {}
+    explicit ModelRecorder(ModelProgram::Scratch policy = ModelProgram::Scratch::Reuse)
+        : ComputeEngine(kHostDomain)
+    {
+        plan_.scratch_ = policy;
+    }
     // Only used in the detached DSL visitor. The tagged quiet NaN is replaced
     // by a slot before sealing, so equal-valued coefficients remain distinct.
     static constexpr std::uint32_t kArgumentTag = 0x7fc10000u;
@@ -442,6 +569,7 @@ public:
             plan_.results_.push_back(*slot);
             plan_.buffers_[*slot].last_use = plan_.nodes_.size();
         }
+        plan_.plan_workspace();
         phase_ = Phase::Sealed;
         return std::make_shared<const ModelProgram>(std::move(plan_));
     }
@@ -542,6 +670,7 @@ public:
                 plan_.saved_.push_back(out);
             }
         }
+        plan_.plan_workspace();
         phase_ = Phase::Sealed;
         return std::make_shared<const ModelProgram>(std::move(plan_));
     }

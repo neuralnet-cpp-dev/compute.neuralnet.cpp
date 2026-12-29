@@ -59,6 +59,62 @@ int main()
         if (EX_UNWRAP(nn::download_vector(*engine, state)) != std::vector<float>{12, 18}) return 24;
         if (EX_UNWRAP(nn::download_vector(*engine, scratch)) != std::vector<float>{0, 0}) return 25;
     }
+    auto twice = [](nn::ComputeEngine& e, const nn::Tensor& t)
+    {
+        return EX_UNWRAP(nn::dsl::compute(e, nn::dsl::leaf(t) + nn::dsl::leaf(t), 2, 1));
+    };
+    // A duplicate input is still live during the consumer. Only the next
+    // expression may take its storage. Keep the first result across replays.
+    for (auto policy : {nn::ModelProgram::Scratch::Separate, nn::ModelProgram::Scratch::Reuse})
+    {
+        auto rec = std::make_shared<nn::ModelRecorder>(policy);
+        auto x = rec->create_tensor(2, 1);
+        EX_UNWRAP(rec->begin_kernel({&x, 1}, {}, 0));
+        auto a = twice(*rec, x);
+        auto b = twice(*rec, a);
+        auto c = twice(*rec, b);
+        auto d = twice(*rec, c);
+        auto out = twice(*rec, d);
+        auto kernel = EX_UNWRAP(rec->seal_kernel({&out, 1}));
+        const auto& memory = kernel->workspace();
+        const auto expected = policy == nn::ModelProgram::Scratch::Reuse ? 2u : 0u;
+        if (memory.reuses != expected || memory.reused_bytes != expected * 8 ||
+            memory.peak_live_bytes != 16) return 26;
+
+        constexpr std::array<float, 2> numbers{1, 3};
+        auto input = EX_UNWRAP(nn::upload_span(*engine, 2, 1, nn::Precision::F32, numbers));
+        nn::Tensor old;
+        for (int step = 0; step < 3; ++step)
+        {
+            auto frame = EX_UNWRAP(nn::ModelFrame::bind(kernel, *engine, {&input, 1}));
+            auto result = EX_UNWRAP(frame.execute());
+            if (result[0].same_storage(input)) return 27;
+            if (step == 0) old = result[0];
+            input = std::move(result[0]);
+        }
+        if (EX_UNWRAP(nn::download_vector(*engine, old)) != std::vector<float>{32, 96}) return 28;
+        if (EX_UNWRAP(nn::download_vector(*engine, input)) != std::vector<float>{32768, 98304}) return 29;
+    }
+    // An escaping view keeps the old data alive even after its parent dies.
+    {
+        auto rec = std::make_shared<nn::ModelRecorder>();
+        auto x = rec->create_tensor(2, 1);
+        EX_UNWRAP(rec->begin_kernel({&x, 1}, {}, 0));
+        auto a = twice(*rec, x);
+        auto view = EX_UNWRAP(rec->reshape(a, 1, 2));
+        auto b = twice(*rec, x);
+        auto c = twice(*rec, b);
+        auto d = twice(*rec, c);
+        const nn::Tensor outputs[]{view, d};
+        auto kernel = EX_UNWRAP(rec->seal_kernel(outputs));
+        if (kernel->workspace().reuses) return 30;
+        constexpr std::array<float, 2> numbers{1, 3};
+        auto input = EX_UNWRAP(nn::upload_span(*engine, 2, 1, nn::Precision::F32, numbers));
+        auto frame = EX_UNWRAP(nn::ModelFrame::bind(kernel, *engine, {&input, 1}));
+        auto result = EX_UNWRAP(frame.execute());
+        if (EX_UNWRAP(nn::download_vector(*engine, result[0])) != std::vector<float>{2, 6}) return 31;
+        if (EX_UNWRAP(nn::download_vector(*engine, result[1])) != std::vector<float>{8, 24}) return 32;
+    }
     auto capture = std::make_shared<nn::ModelRecorder>();
     auto ids = capture->create_tensor(3, 1);
     auto table = capture->create_tensor(3, 2);
