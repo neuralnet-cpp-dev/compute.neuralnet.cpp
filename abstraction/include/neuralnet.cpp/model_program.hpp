@@ -23,12 +23,14 @@ class ModelProgram
     friend class ModelRecorder;
     friend class ModelFrame;
 public:
-    enum class Scratch { Separate, Reuse };
+    enum class Scratch { Separate, Reuse, FrameLocal };
     struct Workspace
     {
         std::size_t peak_live_bytes = 0;
         std::size_t reused_bytes = 0;
         std::size_t reuses = 0;
+        std::size_t frame_slots = 0;
+        std::size_t frame_bytes = 0;
     };
 
 private:
@@ -76,6 +78,7 @@ private:
         std::size_t last_use = 0;
         std::optional<Slot> reuse_from = {};
         bool retained = false;
+        std::optional<Slot> frame_slot = {};
     };
 
     struct Node
@@ -145,8 +148,9 @@ private:
         return life;
     }
 
-    // The sealed plan stores slot numbers only. Each invocation retains its
-    // own tensors, so two frames never compete for an in-flight allocation.
+    // The plan stores numbers only. A stable slot must die in the same
+    // command window as its producer. A saved activation can outlive the
+    // forward fence, including while another invocation is in progress.
     void plan_workspace()
     {
         const auto life = lifetimes();
@@ -177,8 +181,9 @@ private:
                 live += bytes;
                 workspace_.peak_live_bytes = std::max(workspace_.peak_live_bytes, live);
                 expired[last] += bytes;
-                if (scratch_ == Scratch::Reuse && direct && !life[slot].pinned &&
-                    can_overwrite(node))
+                const bool crosses_split = i < split_ && last >= split_;
+                if (scratch_ != Scratch::Separate && direct && !life[slot].pinned &&
+                    can_overwrite(node) && !(scratch_ == Scratch::FrameLocal && crosses_split))
                 {
                     auto& free = available[{rows, cols}];
                     if (!free.empty())
@@ -188,6 +193,11 @@ private:
                         free.pop_back();
                         ++workspace_.reuses;
                         workspace_.reused_bytes += bytes;
+                    }
+                    else if (scratch_ == Scratch::FrameLocal)
+                    {
+                        dst.frame_slot = workspace_.frame_slots++;
+                        workspace_.frame_bytes += bytes;
                     }
                     retire[last].push_back(slot);
                 }
@@ -319,14 +329,23 @@ class ModelFrame
             for (auto slot : node.reads)
                 args.push_back(values_[slot]);
             auto& dst = values_[node.output];
-            const auto donor = plan_->buffers_[node.output].reuse_from;
+            const auto& output = plan_->buffers_[node.output];
+            if (output.frame_slot)
+            {
+                const auto [rows, cols] = output.shape;
+                EX_TRY(scratch, engine_.acquire_program_scratch_impl(plan_, *output.frame_slot,
+                                                                    rows, cols));
+                dst = std::move(*scratch);
+            }
             if (node.op == Op::Clear)
             {
                 EX_TRY_CHECK(engine_.zero(dst));
             }
-            else if (node.op == Op::Into || (donor && (node.op == Op::Eval || node.op == Op::Reduce)))
+            else if (node.op == Op::Into || ((output.reuse_from || dst.valid()) &&
+                                             (node.op == Op::Eval || node.op == Op::Reduce)))
             {
-                if (node.op != Op::Into) dst = std::move(values_[*donor]);
+                if (node.op != Op::Into && output.reuse_from)
+                    dst = std::move(values_[*output.reuse_from]);
                 EX_TRY_CHECK(write_expression(node, args, dst));
             }
             else if (node.op == Op::Scatter)

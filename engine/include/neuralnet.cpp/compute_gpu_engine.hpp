@@ -37,6 +37,7 @@
 #ifdef NN_HAS_VULKAN
 
 #include <cstdint>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -99,6 +100,51 @@ class GpuEngine final : public ComputeEngine
 private:
     std::shared_ptr<GpuBackend> backend_;
 
+    // Keep tensors on the engine, never on the backend they keep alive.
+    // A weak ownership key also distinguishes a new plan at a recycled address.
+    struct ScratchSlot
+    {
+        Tensor value;
+        std::uint64_t recording = 0;
+    };
+    using Ring = std::vector<std::vector<ScratchSlot>>;
+    std::map<std::weak_ptr<const ModelProgram>, Ring, std::owner_less<>> program_scratch_;
+    std::size_t scratch_hits_ = 0, scratch_allocations_ = 0;
+
+    void retire_programs_()
+    {
+        std::erase_if(program_scratch_, [](const auto& entry) { return entry.first.expired(); });
+    }
+
+    exstl::Result<Tensor> acquire_program_scratch_impl(
+        const std::shared_ptr<const ModelProgram>& program, std::size_t slot,
+        std::size_t rows, std::size_t cols) override
+    {
+        if (!backend_->in_batch() || fused::recording_graph()) return Tensor{};
+        auto& ring = program_scratch_[program];
+        const auto index = backend_->recording_slot();
+        if (ring.size() <= index) ring.resize(index + 1);
+        auto& slots = ring[index];
+        if (slots.size() <= slot) slots.resize(slot + 1);
+        auto& entry = slots[slot];
+        // Two executions inside one outer batch have no intervening fence.
+        if (entry.recording == backend_->recording_serial()) return Tensor{};
+        if (!entry.value.valid())
+        {
+            EX_TRY(value, try_create_tensor(rows, cols, Precision::F32));
+            entry.value = std::move(*value);
+            ++scratch_allocations_;
+        }
+        else
+        {
+            if (entry.value.rows() != rows || entry.value.cols() != cols)
+                EX_FAIL("program scratch: inconsistent slot layout");
+            ++scratch_hits_;
+        }
+        entry.recording = backend_->recording_serial();
+        return entry.value;
+    }
+
     // ── Phase 2 运行期 JIT：.nnk 缓存 + 生成器 .so（懒加载，见 docs/internal/33 §2/§10）──
     // 派发 miss → 内存 KernelCache（懒加载自 kernel_cache_path()）→ miss →
     // dlopen libnn-kernelgen.so → nnk_generate_spirv 现编 → insert → 后端懒建
@@ -158,6 +204,7 @@ public:
     {
         NN_PROF_OP("begin_batch");
         NN_STEP_NOTE("begin_batch");
+        retire_programs_();
         return backend_->begin_batch();
     }
 
@@ -219,6 +266,7 @@ public:
     {
         NN_PROF_OP("release_idle_pool_blocks");
         NN_STEP_NOTE("release_idle_pool_blocks");
+        retire_programs_();
         return backend_->release_idle_pool_blocks();
     }
 
@@ -233,7 +281,10 @@ public:
         // 关键缺口——"Tensor 置空但 live 不降"的那部分账）。
         const std::string pd =
             " pending=" + std::to_string(backend_->pending_destroy_bytes() / (1024 * 1024)) + "MB";
-        return "persist{" + p + "} transient{" + t + "}" + pd;
+        return "persist{" + p + "} transient{" + t + "}" + pd +
+               " scratch{plans=" + std::to_string(program_scratch_.size()) +
+               " allocations=" + std::to_string(scratch_allocations_) +
+               " hits=" + std::to_string(scratch_hits_) + "}";
     }
 
     // ── activation offload slab（持久复用缓冲） ───────────────────────

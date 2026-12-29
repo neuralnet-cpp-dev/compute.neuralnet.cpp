@@ -65,7 +65,8 @@ int main()
     };
     // A duplicate input is still live during the consumer. Only the next
     // expression may take its storage. Keep the first result across replays.
-    for (auto policy : {nn::ModelProgram::Scratch::Separate, nn::ModelProgram::Scratch::Reuse})
+    using Scratch = nn::ModelProgram::Scratch;
+    for (auto policy : {Scratch::Separate, Scratch::Reuse, Scratch::FrameLocal})
     {
         auto rec = std::make_shared<nn::ModelRecorder>(policy);
         auto x = rec->create_tensor(2, 1);
@@ -77,14 +78,16 @@ int main()
         auto out = twice(*rec, d);
         auto kernel = EX_UNWRAP(rec->seal_kernel({&out, 1}));
         const auto& memory = kernel->workspace();
-        const auto expected = policy == nn::ModelProgram::Scratch::Reuse ? 2u : 0u;
+        const auto expected = policy == Scratch::Separate ? 0u : 2u;
+        const auto stable = policy == Scratch::FrameLocal ? 2u : 0u;
+        if (memory.frame_slots != stable || memory.frame_bytes != stable * 8) return 33;
         if (memory.reuses != expected || memory.reused_bytes != expected * 8 ||
             memory.peak_live_bytes != 16) return 26;
 
         constexpr std::array<float, 2> numbers{1, 3};
         auto input = EX_UNWRAP(nn::upload_span(*engine, 2, 1, nn::Precision::F32, numbers));
         nn::Tensor old;
-        for (int step = 0; step < 3; ++step)
+        for (int step = 0; step < 12; ++step)
         {
             auto frame = EX_UNWRAP(nn::ModelFrame::bind(kernel, *engine, {&input, 1}));
             auto result = EX_UNWRAP(frame.execute());
@@ -93,7 +96,30 @@ int main()
             input = std::move(result[0]);
         }
         if (EX_UNWRAP(nn::download_vector(*engine, old)) != std::vector<float>{32, 96}) return 28;
-        if (EX_UNWRAP(nn::download_vector(*engine, input)) != std::vector<float>{32768, 98304}) return 29;
+        constexpr float scale = 0x1p60f;
+        if (EX_UNWRAP(nn::download_vector(*engine, input)) != std::vector<float>{scale, 3 * scale})
+            return 29;
+#ifdef NN_TEST_GPU
+        if (policy == Scratch::FrameLocal)
+        {
+            if (engine->pool_stats().find("scratch{plans=1 allocations=12 hits=12}") == std::string::npos)
+                return 34;
+            // The second execution cannot claim the same slots before submission.
+            EX_UNWRAP(engine->begin_batch());
+            for (int i = 0; i < 2; ++i)
+            {
+                auto frame = EX_UNWRAP(nn::ModelFrame::bind(kernel, *engine, {&input, 1}));
+                auto output = EX_UNWRAP(frame.execute());
+                input = std::move(output.front());
+            }
+            EX_UNWRAP(engine->end_batch());
+            if (engine->pool_stats().find("allocations=12 hits=14}") == std::string::npos) return 35;
+            if (EX_UNWRAP(nn::download_vector(*engine, input))[0] != 0x1p70f) return 36;
+            kernel.reset();
+            EX_UNWRAP(engine->release_idle_pool_blocks());
+            if (engine->pool_stats().find("scratch{plans=0 ") == std::string::npos) return 37;
+        }
+#endif
     }
     // An escaping view keeps the old data alive even after its parent dies.
     {
@@ -114,6 +140,29 @@ int main()
         auto result = EX_UNWRAP(frame.execute());
         if (EX_UNWRAP(nn::download_vector(*engine, result[0])) != std::vector<float>{2, 6}) return 31;
         if (EX_UNWRAP(nn::download_vector(*engine, result[1])) != std::vector<float>{8, 24}) return 32;
+    }
+    // Saved forward tensors survive arbitrary batches between the two windows.
+    {
+        auto rec = std::make_shared<nn::ModelRecorder>(Scratch::FrameLocal);
+        auto x = rec->create_tensor(2, 1);
+        EX_UNWRAP(rec->begin(x, {}, {}));
+        auto saved = twice(*rec, x);
+        auto logits = twice(*rec, saved);
+        auto grad = EX_UNWRAP(rec->split(logits));
+        auto dx = EX_UNWRAP(nn::dsl::compute(*rec, nn::dsl::leaf(saved) + nn::dsl::leaf(grad), 2, 1));
+        auto graph = EX_UNWRAP(rec->seal(dx));
+        if (graph->workspace().frame_slots) return 38;
+        constexpr std::array<float, 2> numbers{1, 3};
+        auto input = EX_UNWRAP(nn::upload_span(*engine, 2, 1, nn::Precision::F32, numbers));
+        auto first = EX_UNWRAP(nn::ModelFrame::bind(graph, *engine, {&input, 1}));
+        auto output = EX_UNWRAP(first.forward());
+        for (int i = 0; i < 8; ++i)
+        {
+            auto next = EX_UNWRAP(nn::ModelFrame::bind(graph, *engine, {&output, 1}));
+            (void)EX_UNWRAP(next.forward());
+        }
+        auto result = EX_UNWRAP(first.backward(output));
+        if (EX_UNWRAP(nn::download_vector(*engine, result)) != std::vector<float>{6, 18}) return 39;
     }
     auto capture = std::make_shared<nn::ModelRecorder>();
     auto ids = capture->create_tensor(3, 1);

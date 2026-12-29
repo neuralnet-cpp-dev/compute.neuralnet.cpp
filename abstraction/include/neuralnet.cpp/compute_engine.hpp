@@ -71,6 +71,8 @@
 
 namespace nn
 {
+class ModelProgram;
+class ModelFrame;
 
 namespace dsl
 {
@@ -255,6 +257,17 @@ public:
 
 protected:
     explicit ComputeEngine(DomainId domain) : domain_(domain) {}
+
+private:
+    friend class ModelFrame;
+
+    // The backend leases an exact FP32 destination only after its previous
+    // submission completes. An empty handle requests ordinary evaluation.
+    virtual exstl::Result<Tensor> acquire_program_scratch_impl(
+        const std::shared_ptr<const ModelProgram>&, std::size_t, std::size_t, std::size_t)
+    {
+        return Tensor{};
+    }
 
 public:
     // ── 设备查询 ──────────────────────────────────────────────────────────

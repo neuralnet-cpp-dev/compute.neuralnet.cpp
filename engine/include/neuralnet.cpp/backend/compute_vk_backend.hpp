@@ -701,6 +701,7 @@ private:
         TsCursor ts;                             // 设备侧计时块（NN_PROFILE）
     };
     std::vector<Frame> frames_;
+    std::uint64_t recording_serial_ = 0;
     std::size_t frame_next_ = 0;         // 下一轮转帧（begin/flush 取用）
     std::size_t last_active_frame_ = 0;  // 最近录制/提交的帧（非 batch 销毁决策用）
     bool batch_mode_ = false;
