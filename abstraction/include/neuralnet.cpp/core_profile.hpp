@@ -44,6 +44,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -90,6 +91,11 @@ inline const bool g_enabled = ::exstl::env::flag("NN_PROFILE") || !detail::trace
 [[nodiscard]] inline bool enabled() noexcept
 { return g_enabled; }
 
+// 逐事件时间轴是否在记录（= 设了 NN_PROFILE_TRACE）。结构化阶段事件只在此时
+// 才值得格式化字段（CLI 等不能吃宏的消费方用本谓词 + EventBody + event()）。
+[[nodiscard]] inline bool tracing() noexcept
+{ return g_enabled && !g_trace_path.empty(); }
+
 // ── 聚合桶 ──────────────────────────────────────────────────────────────────
 struct Bucket
 {
@@ -114,13 +120,26 @@ namespace detail
 using StageMap = std::unordered_map<std::string_view, std::unordered_map<std::string_view, Bucket>>;
 
 // Chrome trace 逐事件（仅 NN_PROFILE_TRACE 时记录）
+//   args 非空 = "即时事件"（ph="i"，无时长），承载结构化诊断字段（见 EventBody）。
+//   普通计时事件的 args 为空串，序列化口径与以前逐字相同。
 struct Event
 {
-    const char* name;
-    const char* cat;
-    std::uint64_t ts_us;
-    std::uint64_t dur_us;
-    std::uint32_t tid;
+    const char* name = "";
+    const char* cat = "";
+    std::uint64_t ts_us = 0;
+    std::uint64_t dur_us = 0;
+    std::uint32_t tid = 0;
+    std::string args;
+
+    Event() = default;
+    Event(const char* n, const char* c, std::uint64_t ts, std::uint64_t d, std::uint32_t t)
+        : name(n), cat(c), ts_us(ts), dur_us(d), tid(t)
+    {
+    }
+    Event(const char* n, const char* c, std::uint64_t ts, std::uint32_t t, std::string a)
+        : name(n), cat(c), ts_us(ts), dur_us(0), tid(t), args(std::move(a))
+    {
+    }
 };
 
 struct State
@@ -483,6 +502,107 @@ private:
     std::uint64_t start_ = 0;
 };
 
+// ── 结构化阶段事件（诊断字段，与计时分离）─────────────────────────────────
+//
+// 计时表回答"花了多少时间"，本通道回答"这一步到底发生了什么"：组号、微批号、
+// 真实有效单位、更新前后步号、执行计划来源、归一化单位、LR、结果。事件以
+// Chrome trace 的**即时事件**（ph="i"）写进同一个 trace 文件，分析脚本按
+// tid + ts 建嵌套关系（cli_updates.py）。
+//
+// 三条约束：
+//   · 关闭（未设 NN_PROFILE / NN_PROFILE_TRACE）时零开销——调用方必须先查
+//     `enabled()`（宏 NN_PROF_EVENT 已代劳），body 的构造不得发生在参数之外。
+//   · 只观测：不读回张量、不加同步、不碰计算（铁律 #8）。
+//   · 字段名 = 稳定的脚本契约（改名前先改 research/training-step-graph 的
+//     读取方）。数值字段用 u/f，布尔用 b，字符串用 s（s 负责 JSON 转义）。
+class EventBody
+{
+public:
+    EventBody() = default;
+
+    EventBody& u(const char* key, std::uint64_t v) { return num_(key, v); }
+    EventBody& i(const char* key, std::int64_t v) { return signed_(key, v); }
+    EventBody& b(const char* key, bool v) { return raw_(key, v ? "true" : "false"); }
+    EventBody& f(const char* key, double v, int precision = 6)
+    {
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "%.*f", precision, v);
+        return raw_(key, buf);
+    }
+    EventBody& s(const char* key, std::string_view v)
+    {
+        body_ += sep_();
+        body_ += '"';
+        body_ += key;
+        body_ += "\":\"";
+        for (char ch : v)
+        {
+            switch (ch)
+            {
+            case '"': body_ += "\\\""; break;
+            case '\\': body_ += "\\\\"; break;
+            case '\n': body_ += "\\n"; break;
+            case '\r': body_ += "\\r"; break;
+            case '\t': body_ += "\\t"; break;
+            default:
+                if (static_cast<unsigned char>(ch) < 0x20)
+                {
+                    char esc[8];
+                    std::snprintf(esc, sizeof esc, "\\u%04x", static_cast<unsigned>(ch));
+                    body_ += esc;
+                }
+                else body_ += ch;
+            }
+        }
+        body_ += '"';
+        return *this;
+    }
+
+    [[nodiscard]] const std::string& body() const noexcept { return body_; }
+
+private:
+    [[nodiscard]] const char* sep_()
+    {
+        const char* s = first_ ? "" : ",";
+        first_ = false;
+        return s;
+    }
+    EventBody& raw_(const char* key, const char* value)
+    {
+        body_ += sep_();
+        body_ += '"';
+        body_ += key;
+        body_ += "\":";
+        body_ += value;
+        return *this;
+    }
+    EventBody& num_(const char* key, std::uint64_t v)
+    {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "%llu", static_cast<unsigned long long>(v));
+        return raw_(key, buf);
+    }
+    EventBody& signed_(const char* key, std::int64_t v)
+    {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "%lld", static_cast<long long>(v));
+        return raw_(key, buf);
+    }
+
+    std::string body_;
+    bool first_ = true;
+};
+
+// 记一条阶段事件。body 为空 = 纯标记事件（name 本身就带语义）。
+inline void event(const char* name, const EventBody& body = {})
+{
+    if (!g_enabled || g_trace_path.empty()) return;
+    detail::State& s = detail::state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    s.trace.push_back(
+        detail::Event{name, "phase", detail::now_ns() / 1000, detail::current_tid(), body.body()});
+}
+
 // ── 设备侧回填（Vulkan timestamp query 解析后调用）─────────────────────────
 //   detail：可选的 per-key 归因串（已驻留，见 interned_detail）——非空时同时
 //   计入 device_keys 表；device 表口径不变。
@@ -509,6 +629,18 @@ inline void device_add(const char* name, std::uint64_t ns, const char* detail = 
 #define NN_PROF_CONCAT(a, b) NN_PROF_CONCAT_(a, b)
 #define NN_PROF_SCOPE(name) ::nn::prof::Scope NN_PROF_CONCAT(nn_prof_scope_, __LINE__)(name)
 #define NN_PROF_OP(name) ::nn::prof::Op NN_PROF_CONCAT(nn_prof_op_, __LINE__)(name)
+// 结构化阶段事件：关闭时整块不执行（body 的构造在 blk 内，零开销）。
+//   NN_PROF_EVENT("train.micro", { b.u("group", g); b.f("lr", lr, 8); });
+#define NN_PROF_EVENT(name, blk)                                                                   \
+    do                                                                                             \
+    {                                                                                              \
+        if (::nn::prof::g_enabled)                                                                 \
+        {                                                                                          \
+            ::nn::prof::EventBody nn_prof_body_;                                                   \
+            blk                                                                                    \
+            ::nn::prof::event((name), nn_prof_body_);                                              \
+        }                                                                                          \
+    } while (false)
 
 // ── 报告 ────────────────────────────────────────────────────────────────────
 //   out        : 打表文件（默认 stderr）
@@ -551,11 +683,23 @@ inline void write_trace(const std::string& path)
     bool first = true;
     for (const auto& e : events)
     {
-        std::fprintf(f,
-                     "%s{\"name\":\"%s\",\"cat\":\"%s\",\"ph\":\"X\","
-                     "\"ts\":%llu,\"dur\":%llu,\"pid\":0,\"tid\":%u}",
-                     first ? "" : ",", e.name, e.cat, static_cast<unsigned long long>(e.ts_us),
-                     static_cast<unsigned long long>(e.dur_us), e.tid);
+        if (e.args.empty())
+        {
+            std::fprintf(f,
+                         "%s{\"name\":\"%s\",\"cat\":\"%s\",\"ph\":\"X\","
+                         "\"ts\":%llu,\"dur\":%llu,\"pid\":0,\"tid\":%u}",
+                         first ? "" : ",", e.name, e.cat, static_cast<unsigned long long>(e.ts_us),
+                         static_cast<unsigned long long>(e.dur_us), e.tid);
+        }
+        else
+        {
+            // 结构化阶段事件：即时事件（ph="i"），字段在 args 里。
+            std::fprintf(f,
+                         "%s{\"name\":\"%s\",\"cat\":\"%s\",\"ph\":\"i\","
+                         "\"ts\":%llu,\"pid\":0,\"tid\":%u,\"s\":\"t\",\"args\":{%s}}",
+                         first ? "" : ",", e.name, e.cat, static_cast<unsigned long long>(e.ts_us),
+                         e.tid, e.args.c_str());
+        }
         first = false;
     }
     std::fprintf(f, "]}\n");
