@@ -1011,6 +1011,64 @@ private:
     { return update(expression(Op::Into, spec, rows, cols), inputs, out); }
 
 
+    // Entries with a stateful effect must refuse explicitly: the base class
+    // answers offload and readback with a no-op or a 1x1 placeholder, so letting
+    // them through would record a plan that silently drops that part of the work.
+    exstl::Result<Tensor> create_offload_buffer_impl(std::size_t bytes) override
+    {
+        EX_FAIL("model capture: unsupported create_offload_buffer（" + std::to_string(bytes) +
+                " bytes）");
+    }
+    exstl::Result<void> offload_save_impl(const Tensor& buffer, std::size_t byte_offset,
+                                          const Tensor& src) override
+    {
+        EX_FAIL("model capture: unsupported offload_save（buffer " + buffer.shape_str() +
+                "，offset " + std::to_string(byte_offset) + "，src " + src.shape_str() + "）");
+    }
+    exstl::Result<Tensor> offload_restore_impl(const Tensor& buffer, std::size_t byte_offset,
+                                               std::size_t rows, std::size_t cols,
+                                               Precision P) override
+    {
+        EX_FAIL("model capture: unsupported offload_restore（buffer " + buffer.shape_str() +
+                "，offset " + std::to_string(byte_offset) + "，" + std::to_string(rows) + "×" +
+                std::to_string(cols) + " " + precision_name(P) + "）");
+    }
+    exstl::Result<void> submit_scalar_readback_impl(std::size_t slot, const Tensor& t) override
+    {
+        EX_FAIL("model capture: unsupported submit_scalar_readback（slot " + std::to_string(slot) +
+                "，" + t.shape_str() + "）");
+    }
+    exstl::Result<void> copy_into(Tensor& dst, const Tensor& src) override
+    {
+        EX_FAIL("model capture: unsupported copy_into（dst " + dst.shape_str() + "，src " +
+                src.shape_str() + "）");
+    }
+    exstl::Result<void> cast_into(const Tensor& src, Tensor& dst) override
+    {
+        EX_FAIL("model capture: unsupported cast_into（src " + src.shape_str() + " " +
+                precision_name(src.precision()) + "，dst " + dst.shape_str() + " " +
+                precision_name(dst.precision()) + "）");
+    }
+    // Same-precision cast is a zero-copy alias in the base class; anything else
+    // is a precision change the capture path does not carry.
+    exstl::Result<Tensor> cast_impl(const Tensor& src, Precision dst) override
+    {
+        if (src.precision() != dst)
+            EX_FAIL("model capture: cast requires matching precision（" + src.shape_str() + " " +
+                    precision_name(src.precision()) + " → " + precision_name(dst) + "）");
+        return src;
+    }
+    exstl::Result<void> eval_expr_reduce_into_impl(const ExprSpec&, std::span<const Tensor>,
+                                                   std::size_t, std::size_t, Tensor& out) override
+    { EX_FAIL("model capture: unsupported eval_expr_reduce_into（" + out.shape_str() + "）"); }
+    exstl::Result<void> eval_expr_multi_into_impl(const ExprSpec&, std::span<const Tensor>,
+                                                  std::size_t, std::size_t,
+                                                  std::span<Tensor> outs) override
+    {
+        EX_FAIL("model capture: unsupported eval_expr_multi_into（" + std::to_string(outs.size()) +
+                " outputs）");
+    }
+
     // Operations outside the certified surface fail at capture time.
     exstl::Result<void> begin_batch() override
     { EX_FAIL("model capture: unsupported begin_batch"); }
