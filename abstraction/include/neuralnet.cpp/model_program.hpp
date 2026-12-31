@@ -166,11 +166,13 @@ private:
         }
     }
 
-    // In-place entries may target a forward temporary; a value producer may not.
+    // In-place entries write storage that already exists: they may target a
+    // forward temporary (unlike a producer), and they must never be treated as
+    // a fresh allocation by the workspace planner.
     static constexpr bool writes_in_place(Op op)
     {
         return op == Op::Into || op == Op::Scatter || op == Op::Insert || op == Op::AddInplace ||
-               op == Op::ScaleInplace;
+               op == Op::ScaleInplace || op == Op::Clear;
     }
 
     [[nodiscard]] exstl::Result<void> validate_parameters_() const
@@ -259,8 +261,8 @@ private:
 
             // A producer and its last input overlap at the dispatch. Retire
             // AFTER dispatch, even for a repeated operand or a write-only op.
-            const bool produces = dst.role == Role::Temporary && node.op != Op::View &&
-                                  node.op != Op::Into && node.op != Op::Scatter && node.op != Op::Clear;
+            const bool produces =
+                dst.role == Role::Temporary && node.op != Op::View && !writes_in_place(node.op);
             if (produces)
             {
                 const auto [rows, cols] = dst.shape;
