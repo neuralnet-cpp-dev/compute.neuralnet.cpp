@@ -128,44 +128,6 @@ private:
         explicit Node(Op kind) : op(kind) {}
     };
 
-    struct ParameterCount
-    { std::size_t integers, reals; };
-
-    // One row per direct primitive. This is the only place that knows how many
-    // arguments an entry takes; the frame reads them positionally.
-    static constexpr ParameterCount parameter_counts(Op op)
-    {
-        switch (op)
-        {
-        case Op::Matmul:
-            return {2, 0};
-        case Op::BatchedMatmul:
-            return {3, 1};
-        case Op::MatmulBias:
-            return {2, 0};
-        case Op::Slice:
-            return {2, 0};
-        case Op::Insert:
-            return {1, 0};
-        case Op::GroupedReduce:
-        case Op::GroupedReduceMax:
-            return {2, 0};
-        case Op::ScaleInplace:
-            return {0, 1};
-        case Op::Im2col:
-        case Op::Col2im:
-            return {8, 0};
-        case Op::ScanPrefix:
-            return {5, 0};
-        case Op::ScanSuffix:
-            return {4, 0};
-        case Op::OuterCol:
-            return {2, 0};
-        default:
-            return {0, 0};
-        }
-    }
-
     // In-place entries write storage that already exists: they may target a
     // forward temporary (unlike a producer), and they must never be treated as
     // a fresh allocation by the workspace planner.
@@ -179,10 +141,11 @@ private:
     {
         for (std::size_t i = 0; i < nodes_.size(); ++i)
         {
-            const auto count = parameter_counts(nodes_[i].op);
-            if (nodes_[i].params.size() != count.integers || nodes_[i].coeffs.size() != count.reals)
+            const auto tag = static_cast<std::size_t>(nodes_[i].op);
+            EX_TRY(count, parameter_counts(tag));
+            if (nodes_[i].params.size() != count->integers || nodes_[i].coeffs.size() != count->reals)
                 EX_FAIL("model program: primitive argument count mismatch at node " +
-                        std::to_string(i));
+                        std::to_string(i) + "（tag " + std::to_string(tag) + "）");
         }
         return {};
     }
@@ -322,6 +285,65 @@ public:
     Scratch scratch_policy() const noexcept { return scratch_; }
     std::size_t forward_count() const { return split_; }
     std::size_t node_count() const { return nodes_.size(); }
+    // 原语参数表（唯一真源）：原语标签 → 位置参数个数。
+    // 标签 = 私有枚举 Op 的序号；帧按位置读 params / coeffs，所以表里的
+    // 数字必须与录制侧写入的个数逐一对应。表内没有的标签立即失败：漏登记
+    // 若被当成"零参数原语"放过，seal 会通过而帧按错位读参数（静默错算）。
+    // 新增原语时**必须**在本表补一行，否则 seal 期在此报错并指出标签。
+    struct ParameterCount
+    { std::size_t integers, reals; };
+    static exstl::Result<ParameterCount> parameter_counts(std::size_t tag)
+    {
+        switch (static_cast<Op>(tag))
+        {
+        // 无参数原语：几何/掩码/字面量等全部走节点自带字段（rows/cols/batch/
+        // inverse/begin_mode/literal/spec），不占位置参数表——逐个显式列出。
+        case Op::Eval:
+        case Op::Reduce:
+        case Op::Into:
+        case Op::Clone:
+        case Op::Transpose:
+        case Op::Rearrange:
+        case Op::Gather:
+        case Op::Scatter:
+        case Op::View:
+        case Op::Clear:
+        case Op::Zero:
+        case Op::Literal:
+        case Op::RowReduce:
+        case Op::ColReduce:
+        case Op::ColReduceMax:
+        case Op::AddInplace:
+            return ParameterCount{0, 0};
+        case Op::Matmul:
+            return ParameterCount{2, 0};
+        case Op::BatchedMatmul:
+            return ParameterCount{3, 1};
+        case Op::MatmulBias:
+            return ParameterCount{2, 0};
+        case Op::Slice:
+            return ParameterCount{2, 0};
+        case Op::Insert:
+            return ParameterCount{1, 0};
+        case Op::GroupedReduce:
+        case Op::GroupedReduceMax:
+            return ParameterCount{2, 0};
+        case Op::ScaleInplace:
+            return ParameterCount{0, 1};
+        case Op::Im2col:
+        case Op::Col2im:
+            return ParameterCount{8, 0};
+        case Op::ScanPrefix:
+            return ParameterCount{5, 0};
+        case Op::ScanSuffix:
+            return ParameterCount{4, 0};
+        case Op::OuterCol:
+            return ParameterCount{2, 0};
+        }
+        // 表外标签的唯一出口：不猜参数个数，立即报错并指出标签与期望动作。
+        EX_FAIL("model program: primitive tag " + std::to_string(tag) +
+                " is not in parameter_counts（漏登记：先把该原语的整型/实数参数个数补进参数表）");
+    }
     std::pair<std::size_t, std::size_t> output_shape() const
     {
         if (kernel_) return {};
