@@ -69,7 +69,12 @@ private:
         // Window expansion and its adjoint: Conv2D / MaxPool2D / PatchEmbedding call
         // them directly, and their own kernel is what the sequential path uses.
         Im2col,
-        Col2im
+        Col2im,
+        // Stateful scans carry a running matrix across positions, so their order
+        // is part of the mathematics: a fused expression cannot replace them.
+        ScanPrefix,
+        ScanSuffix,
+        OuterCol
     };
     enum class Role
     {
@@ -150,6 +155,12 @@ private:
         case Op::Im2col:
         case Op::Col2im:
             return {8, 0};
+        case Op::ScanPrefix:
+            return {5, 0};
+        case Op::ScanSuffix:
+            return {4, 0};
+        case Op::OuterCol:
+            return {2, 0};
         default:
             return {0, 0};
         }
@@ -419,6 +430,18 @@ class ModelFrame
             return engine_.col2im(args[0], node.params[0], node.params[1], node.params[2],
                                   node.params[3], node.params[4], node.params[5], node.params[6],
                                   node.params[7]);
+        case Op::ScanPrefix:
+            return engine_.scan_prefix_outer(args[0], args[1], args[2], args[3], args[4], args[5],
+                                             node.params[0] != 0, node.params[1], node.params[2],
+                                             node.params[3] != 0, args[6], node.params[4] != 0,
+                                             Precision::F32);
+        case Op::ScanSuffix:
+            return engine_.scan_suffix_outer(args[0], args[1], args[2], node.params[0],
+                                             node.params[1], node.params[2] != 0, args[3],
+                                             node.params[3] != 0, Precision::F32);
+        case Op::OuterCol:
+            return engine_.outer_col(args[0], args[1], args[2], node.params[0], node.params[1] != 0,
+                                     Precision::F32);
         case Op::Into:
         case Op::Scatter:
         case Op::Insert:
@@ -1157,18 +1180,101 @@ private:
         node.coeffs = {s};
         return update(std::move(node), {}, A);
     }
-    exstl::Result<Tensor> scan_prefix_outer_impl(const Tensor&, const Tensor&, const Tensor&,
-                                                 const Tensor&, const Tensor&, const Tensor&, bool,
-                                                 std::size_t, std::size_t, bool, const Tensor&,
-                                                 bool, Precision) override
-    { EX_FAIL("model capture: unsupported scan_prefix_outer"); }
-    exstl::Result<Tensor> scan_suffix_outer_impl(const Tensor&, const Tensor&, const Tensor&,
-                                                 std::size_t, std::size_t, bool, const Tensor&,
-                                                 bool, Precision) override
-    { EX_FAIL("model capture: unsupported scan_suffix_outer"); }
-    exstl::Result<Tensor> outer_col_impl(const Tensor&, const Tensor&, const Tensor&, std::size_t,
-                                         bool, Precision) override
-    { EX_FAIL("model capture: unsupported outer_col"); }
+    // The scans fix the head layout, the running-state layout and the per-position
+    // accumulation order; the headers state which of those a caller may vary.
+    static exstl::Result<void> check_scan_(const char* op, const Tensor& lead, std::size_t dk,
+                                           std::size_t heads, bool has_bnd, const Tensor& bnd)
+    {
+        if (!dk || !heads)
+            EX_FAIL(std::string("model capture: ") + op + " needs dk/heads > 0（dk " +
+                    std::to_string(dk) + "，heads " + std::to_string(heads) + "）");
+        if (lead.rows() % (dk * heads))
+            EX_FAIL(std::string("model capture: ") + op + " rows are not divisible by H*dk（" +
+                    lead.shape_str() + "，H*dk " + std::to_string(dk * heads) + "）");
+        if (has_bnd)
+        {
+            const auto expected = (lead.rows() / (dk * heads)) * lead.cols();
+            if (bnd.rows() != 1 || bnd.cols() != expected)
+                EX_FAIL(std::string("model capture: ") + op + " boundary must be (1, B*seq)（" +
+                        bnd.shape_str() + "，expected 1×" + std::to_string(expected) + "）");
+        }
+        return {};
+    }
+    exstl::Result<Tensor> scan_prefix_outer_impl(const Tensor& K, const Tensor& V, const Tensor& P,
+                                                 const Tensor& R, const Tensor& A0,
+                                                 const Tensor& B0, bool has_state, std::size_t dk,
+                                                 std::size_t heads, bool causal,
+                                                 const Tensor& boundary, bool has_bnd,
+                                                 Precision prec) override
+    {
+        if (prec != Precision::F32 || K.precision() != Precision::F32 ||
+            V.precision() != Precision::F32 || P.precision() != Precision::F32 ||
+            R.precision() != Precision::F32)
+            EX_FAIL("model capture: scan_prefix_outer requires FP32（" + K.shape_str() + "）");
+        EX_TRY_CHECK(check_scan_("scan_prefix_outer", K, dk, heads, has_bnd, boundary));
+        const auto row_shape = Shape{K.rows(), K.cols()};
+        const auto same = [&](const Tensor& t, const Shape& s,
+                              const char* name) -> exstl::Result<void>
+        {
+            if (t.rows() != s.rows || t.cols() != s.cols)
+                EX_FAIL(std::string("model capture: scan_prefix_outer ") + name +
+                        " shape mismatch（" + t.shape_str() + "，expected " +
+                        std::to_string(s.rows) + "×" + std::to_string(s.cols) + "）");
+            return {};
+        };
+        EX_TRY_CHECK(same(V, row_shape, "V"));
+        EX_TRY_CHECK(same(P, row_shape, "P"));
+        EX_TRY_CHECK(same(R, row_shape, "R"));
+        if (has_state)
+        {
+            EX_TRY_CHECK(same(A0, {heads * dk, dk}, "A0"));
+            EX_TRY_CHECK(same(B0, {heads * dk, dk}, "B0"));
+        }
+        Node node(Op::ScanPrefix);
+        node.params = {has_state ? 1u : 0u, dk, heads, causal ? 1u : 0u, has_bnd ? 1u : 0u};
+        const Tensor args[] = {K, V, P, R, A0, B0, boundary};
+        return produce(std::move(node), args, {K.rows() * 5, K.cols()});
+    }
+    exstl::Result<Tensor> scan_suffix_outer_impl(const Tensor& D, const Tensor& X, const Tensor& Y,
+                                                 std::size_t dk, std::size_t heads, bool causal,
+                                                 const Tensor& boundary, bool has_bnd,
+                                                 Precision prec) override
+    {
+        if (prec != Precision::F32 || D.precision() != Precision::F32 ||
+            X.precision() != Precision::F32 || Y.precision() != Precision::F32)
+            EX_FAIL("model capture: scan_suffix_outer requires FP32（" + X.shape_str() + "）");
+        EX_TRY_CHECK(check_scan_("scan_suffix_outer", X, dk, heads, has_bnd, boundary));
+        if (D.rows() != X.rows() * dk || D.cols() != X.cols())
+            EX_FAIL("model capture: scan_suffix_outer D must be (B*H*dk*dk, seq)（" +
+                    D.shape_str() + "，X " + X.shape_str() + "，dk " + std::to_string(dk) + "）");
+        if (Y.rows() != X.rows() || Y.cols() != X.cols())
+            EX_FAIL("model capture: scan_suffix_outer X/Y shape mismatch（" + X.shape_str() +
+                    " vs " + Y.shape_str() + "）");
+        Node node(Op::ScanSuffix);
+        node.params = {dk, heads, causal ? 1u : 0u, has_bnd ? 1u : 0u};
+        const Tensor args[] = {D, X, Y, boundary};
+        return produce(std::move(node), args, {X.rows() * 3, X.cols()});
+    }
+    exstl::Result<Tensor> outer_col_impl(const Tensor& P, const Tensor& R, const Tensor& S,
+                                         std::size_t dk, bool has_scale, Precision prec) override
+    {
+        if (prec != Precision::F32 || P.precision() != Precision::F32 ||
+            R.precision() != Precision::F32)
+            EX_FAIL("model capture: outer_col requires FP32（" + P.shape_str() + "）");
+        if (!dk || P.rows() % dk)
+            EX_FAIL("model capture: outer_col rows are not divisible by dk（" + P.shape_str() +
+                    "，dk " + std::to_string(dk) + "）");
+        if (R.rows() != P.rows() || R.cols() != P.cols())
+            EX_FAIL("model capture: outer_col P/R shape mismatch（" + P.shape_str() + " vs " +
+                    R.shape_str() + "）");
+        if (has_scale && (S.rows() != P.rows() || S.cols() != P.cols()))
+            EX_FAIL("model capture: outer_col scale must match P（" + S.shape_str() + " vs " +
+                    P.shape_str() + "）");
+        Node node(Op::OuterCol);
+        node.params = {dk, has_scale ? 1u : 0u};
+        const Tensor args[] = {P, R, S};
+        return produce(std::move(node), args, {P.rows() * dk, P.cols()});
+    }
     // Reductions keep their own entry: the engine accumulates in its own order,
     // and col_reduce_max / grouped_reduce_sum have direct callers inside layers.
     exstl::Result<Tensor> row_reduce_sum_impl(const Tensor& A, Precision P) override
