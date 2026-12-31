@@ -24,6 +24,7 @@
 // ═══════════════════════════════════════════════════════════════════════════
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <concepts>
 #include <cstdint>
@@ -89,6 +90,14 @@ struct SpecBuilder
 
     ExprOperand add_const(Scalar v)
     {
+        // 按值去重（十进制字面量重复出现是常态：掩码/归一化链里的 0/1/-inf）。
+        // 不去重时同一个值每出现一次就占一个 PC 槽 → 稍长的逐元素表达式会撞
+        // EXPR_MAX_CONSTS(16)；去重后槽位数 = 不同字面量个数。按**位模式**比较
+        // （不用 ==：避免 0.0 与 -0.0 互相合并而改变符号语义）。
+        const auto bits = [](Scalar x) { return std::bit_cast<std::uint32_t>(x); };
+        for (std::size_t i = 0; i < spec.consts.size(); ++i)
+            if (bits(spec.consts[i]) == bits(v))
+                return expr::cst(static_cast<std::uint8_t>(i));
         spec.consts.push_back(v);
         return expr::cst(static_cast<std::uint8_t>(spec.consts.size() - 1));
     }
