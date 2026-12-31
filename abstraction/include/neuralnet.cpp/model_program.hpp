@@ -48,7 +48,13 @@ private:
         View,
         Clear,
         Zero,
-        Literal
+        Literal,
+        // Direct primitives. Each one replays the engine entry that recorded it,
+        // so the plan keeps that kernel's own accumulation order. Expressing the
+        // same mathematics as a fused expression would not be bit-identical.
+        Matmul,
+        BatchedMatmul,
+        MatmulBias
     };
     enum class Role
     {
@@ -94,8 +100,45 @@ private:
         SavedExprMode begin_mode = SavedExprMode::Off;
         bool ends_region = false;
         std::vector<Scalar> literal;
+        // Scalar arguments of a direct primitive, positionally in the order of the
+        // engine entry it replays (booleans as 0/1). Counts are checked at seal
+        // time, so a malformed plan cannot index past either vector.
+        std::vector<std::size_t> params;
+        std::vector<Scalar> coeffs;
         explicit Node(Op kind) : op(kind) {}
     };
+
+    struct ParameterCount
+    { std::size_t integers, reals; };
+
+    // One row per direct primitive. This is the only place that knows how many
+    // arguments an entry takes; the frame reads them positionally.
+    static constexpr ParameterCount parameter_counts(Op op)
+    {
+        switch (op)
+        {
+        case Op::Matmul:
+            return {2, 0};
+        case Op::BatchedMatmul:
+            return {3, 1};
+        case Op::MatmulBias:
+            return {2, 0};
+        default:
+            return {0, 0};
+        }
+    }
+
+    [[nodiscard]] exstl::Result<void> validate_parameters_() const
+    {
+        for (std::size_t i = 0; i < nodes_.size(); ++i)
+        {
+            const auto count = parameter_counts(nodes_[i].op);
+            if (nodes_[i].params.size() != count.integers || nodes_[i].coeffs.size() != count.reals)
+                EX_FAIL("model program: primitive argument count mismatch at node " +
+                        std::to_string(i));
+        }
+        return {};
+    }
 
     std::vector<Buffer> buffers_;
     std::vector<Node> nodes_;
@@ -311,6 +354,15 @@ class ModelFrame
         case Op::Zero:
             return engine_.try_create_tensor(shape.rows, shape.cols, Precision::F32,
                                              InitSpec::zero());
+        case Op::Matmul:
+            return engine_.matmul(args[0], args[1], node.params[0] != 0, node.params[1] != 0,
+                                  Precision::F32);
+        case Op::BatchedMatmul:
+            return engine_.batched_matmul(args[0], args[1], node.params[0], node.params[1] != 0,
+                                          node.params[2] != 0, node.coeffs[0], Precision::F32);
+        case Op::MatmulBias:
+            return engine_.matmul_with_bias(args[0], args[1], args[2], node.params[0] != 0,
+                                            node.params[1] != 0, Precision::F32);
         case Op::Into:
         case Op::Scatter:
             break;
@@ -487,8 +539,16 @@ class ModelRecorder final : public ComputeEngine, public ProgramInputs
         if (it == slots_.end()) EX_FAIL("model capture: unbound tensor or unclassified upload");
         if (expected_epochs_[it->second] != t.write_epoch())
             EX_FAIL("model capture: unrecorded write to bound storage");
-        if (!plan_.buffers_[it->second].shape.accepts(t))
-            EX_FAIL("model capture: unsupported view");
+        // A rejection must name the shape and the precision it got: a capture
+        // failure has to be diagnosable from the log alone.
+        if (!t.valid()) EX_FAIL("model capture: operand is not a live tensor");
+        if (t.precision() != Precision::F32)
+            EX_FAIL("model capture: FP32 operand required（" + t.shape_str() + " is " +
+                    std::string(precision_name(t.precision())) + "）");
+        const auto& shape = plan_.buffers_[it->second].shape;
+        if (t.rows() != shape.rows || t.cols() != shape.cols)
+            EX_FAIL("model capture: recorded view changed（recorded " + std::to_string(shape.rows) +
+                    "×" + std::to_string(shape.cols) + "，got " + t.shape_str() + "）");
         return it->second;
     }
 
@@ -601,6 +661,7 @@ public:
             plan_.buffers_[*slot].last_use = plan_.nodes_.size();
         }
         plan_.plan_workspace();
+        EX_TRY_CHECK(plan_.validate_parameters_());
         phase_ = Phase::Sealed;
         return std::make_shared<const ModelProgram>(std::move(plan_));
     }
@@ -702,6 +763,7 @@ public:
             }
         }
         plan_.plan_workspace();
+        EX_TRY_CHECK(plan_.validate_parameters_());
         phase_ = Phase::Sealed;
         return std::make_shared<const ModelProgram>(std::move(plan_));
     }
@@ -738,6 +800,30 @@ public:
 
 private:
     std::vector<Stream> streams_;
+
+    // Output shape of a contraction under the engine's own convention: A is
+    // (batch*rows_per_batch, cols), transA swaps its row/column roles.
+    static exstl::Result<Shape> contraction_shape_(const Tensor& A, const Tensor& B,
+                                                   std::size_t batch, bool transA, bool transB)
+    {
+        if (!batch || A.rows() % batch || B.rows() % batch)
+            EX_FAIL("model capture: batch does not divide the contraction rows");
+        const auto a_rows = A.rows() / batch;
+        const auto b_rows = B.rows() / batch;
+        const auto m = transA ? A.cols() : a_rows;
+        const auto n = transB ? b_rows : B.cols();
+        const auto k = transA ? a_rows : A.cols();
+        const auto k2 = transB ? B.cols() : b_rows;
+        if (!m || !n || k != k2)
+            EX_FAIL("model capture: incompatible contraction axes（A " + std::to_string(A.rows()) +
+                    "×" + std::to_string(A.cols()) + (transA ? "^T" : "") + "，B " +
+                    std::to_string(B.rows()) + "×" + std::to_string(B.cols()) +
+                    (transB ? "^T" : "") + "，batch " + std::to_string(batch) + "）");
+        if (batch > std::numeric_limits<std::size_t>::max() / m)
+            EX_FAIL("model capture: contraction output overflows the shape domain");
+        return Shape{batch * m, n};
+    }
+
     exstl::Result<Tensor> create_tensor_impl(std::size_t rows, std::size_t cols,
                                              Precision p) override
     {
@@ -861,14 +947,62 @@ private:
                                       std::size_t, std::size_t, std::size_t, std::size_t,
                                       std::size_t) override
     { EX_FAIL("model capture: unsupported col2im"); }
-    exstl::Result<Tensor> matmul_impl(const Tensor&, const Tensor&, bool, bool, Precision) override
-    { EX_FAIL("model capture: unsupported matmul"); }
-    exstl::Result<Tensor> batched_matmul_impl(const Tensor&, const Tensor&, std::size_t, bool, bool,
-                                              Scalar, Precision) override
-    { EX_FAIL("model capture: unsupported batched_matmul"); }
-    exstl::Result<Tensor> matmul_with_bias_impl(const Tensor&, const Tensor&, const Tensor&, bool,
-                                                bool, Precision) override
-    { EX_FAIL("model capture: unsupported matmul_with_bias"); }
+    // Direct primitives replay the entry that recorded them; the frame re-checks
+    // the real result shape, so a wrong derivation cannot pass silently.
+    exstl::Result<Tensor> matmul_impl(const Tensor& A, const Tensor& B, bool transA, bool transB,
+                                      Precision P) override
+    {
+        if (P != Precision::F32) EX_FAIL("model capture: FP32 matmul required");
+        if (A.precision() != Precision::F32 || B.precision() != Precision::F32)
+            EX_FAIL("model capture: matmul requires FP32 operands（A " + A.shape_str() + " " +
+                    precision_name(A.precision()) + "，B " + B.shape_str() + " " +
+                    precision_name(B.precision()) + "）");
+        EX_TRY(derived, contraction_shape_(A, B, 1, transA, transB));
+        const Shape shape = *derived;
+        Node node(Op::Matmul);
+        node.params = {transA ? 1u : 0u, transB ? 1u : 0u};
+        const Tensor args[] = {A, B};
+        return produce(std::move(node), args, shape);
+    }
+    exstl::Result<Tensor> batched_matmul_impl(const Tensor& A, const Tensor& B, std::size_t batch,
+                                              bool transA, bool transB, Scalar alpha,
+                                              Precision P) override
+    {
+        if (P != Precision::F32) EX_FAIL("model capture: FP32 batched_matmul required");
+        if (A.precision() != Precision::F32 || B.precision() != Precision::F32)
+            EX_FAIL("model capture: batched_matmul requires FP32 operands（A " + A.shape_str() +
+                    " " + precision_name(A.precision()) + "，B " + B.shape_str() + " " +
+                    precision_name(B.precision()) + "）");
+        if (!std::isfinite(alpha)) EX_FAIL("model capture: non-finite batched_matmul scale");
+        EX_TRY(derived, contraction_shape_(A, B, batch, transA, transB));
+        const Shape shape = *derived;
+        Node node(Op::BatchedMatmul);
+        node.params = {batch, transA ? 1u : 0u, transB ? 1u : 0u};
+        node.coeffs = {alpha};
+        const Tensor args[] = {A, B};
+        return produce(std::move(node), args, shape);
+    }
+    exstl::Result<Tensor> matmul_with_bias_impl(const Tensor& A, const Tensor& B,
+                                                const Tensor& bias, bool transA, bool transB,
+                                                Precision P) override
+    {
+        if (P != Precision::F32) EX_FAIL("model capture: FP32 matmul_with_bias required");
+        if (A.precision() != Precision::F32 || B.precision() != Precision::F32 ||
+            bias.precision() != Precision::F32)
+            EX_FAIL("model capture: matmul_with_bias requires FP32 operands（A " + A.shape_str() +
+                    " " + precision_name(A.precision()) + "，B " + B.shape_str() + " " +
+                    precision_name(B.precision()) + "，bias " + bias.shape_str() + " " +
+                    precision_name(bias.precision()) + "）");
+        EX_TRY(derived, contraction_shape_(A, B, 1, transA, transB));
+        const Shape shape = *derived;
+        // A row vector is the only bias form the row-broadcast view certifies.
+        if (bias.rows() != shape.rows || bias.cols() != 1)
+            EX_FAIL("model capture: bias must be (rows, 1) for matmul_with_bias");
+        Node node(Op::MatmulBias);
+        node.params = {transA ? 1u : 0u, transB ? 1u : 0u};
+        const Tensor args[] = {A, B, bias};
+        return produce(std::move(node), args, shape);
+    }
     exstl::Result<void> add_inplace_impl(Tensor&, const Tensor&) override
     { EX_FAIL("model capture: unsupported add_inplace"); }
     exstl::Result<void> scale_inplace_impl(Tensor&, Scalar) override
