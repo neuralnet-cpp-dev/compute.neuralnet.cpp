@@ -54,7 +54,18 @@ private:
         // same mathematics as a fused expression would not be bit-identical.
         Matmul,
         BatchedMatmul,
-        MatmulBias
+        MatmulBias,
+        // Data movement and reduction keep their own entry for the same reason,
+        // and because some layers call them directly next to expression users.
+        Slice,
+        Insert,
+        RowReduce,
+        ColReduce,
+        ColReduceMax,
+        GroupedReduce,
+        GroupedReduceMax,
+        AddInplace,
+        ScaleInplace
     };
     enum class Role
     {
@@ -123,9 +134,25 @@ private:
             return {3, 1};
         case Op::MatmulBias:
             return {2, 0};
+        case Op::Slice:
+            return {2, 0};
+        case Op::Insert:
+            return {1, 0};
+        case Op::GroupedReduce:
+        case Op::GroupedReduceMax:
+            return {2, 0};
+        case Op::ScaleInplace:
+            return {0, 1};
         default:
             return {0, 0};
         }
+    }
+
+    // In-place entries may target a forward temporary; a value producer may not.
+    static constexpr bool writes_in_place(Op op)
+    {
+        return op == Op::Into || op == Op::Scatter || op == Op::Insert || op == Op::AddInplace ||
+               op == Op::ScaleInplace;
     }
 
     [[nodiscard]] exstl::Result<void> validate_parameters_() const
@@ -363,8 +390,25 @@ class ModelFrame
         case Op::MatmulBias:
             return engine_.matmul_with_bias(args[0], args[1], args[2], node.params[0] != 0,
                                             node.params[1] != 0, Precision::F32);
+        case Op::Slice:
+            return engine_.slice_rows(args[0], node.params[0], node.params[1]);
+        case Op::RowReduce:
+            return engine_.row_reduce_sum(args[0], Precision::F32);
+        case Op::ColReduce:
+            return engine_.col_reduce_sum(args[0], Precision::F32);
+        case Op::ColReduceMax:
+            return engine_.col_reduce_max(args[0], Precision::F32);
+        case Op::GroupedReduce:
+            return engine_.grouped_reduce_sum(args[0], node.params[0], node.params[1],
+                                              Precision::F32);
+        case Op::GroupedReduceMax:
+            return engine_.grouped_reduce_max(args[0], node.params[0], node.params[1],
+                                              Precision::F32);
         case Op::Into:
         case Op::Scatter:
+        case Op::Insert:
+        case Op::AddInplace:
+        case Op::ScaleInplace:
             break;
         }
         EX_FAIL("model program: invalid value producer");
@@ -415,6 +459,15 @@ class ModelFrame
             else if (node.op == Op::Scatter)
             {
                 EX_TRY_CHECK(engine_.scatter_add_rows(dst, args[0], args[1]));
+            }
+            else if (node.op == Op::Insert)
+            {
+                EX_TRY_CHECK(engine_.insert_rows(dst, node.params[0], args[0]));
+            }
+            else if (node.op == Op::AddInplace) { EX_TRY_CHECK(engine_.add_inplace(dst, args[0])); }
+            else if (node.op == Op::ScaleInplace)
+            {
+                EX_TRY_CHECK(engine_.scale_inplace(dst, node.coeffs[0]));
             }
             else
             {
@@ -599,7 +652,8 @@ class ModelRecorder final : public ComputeEngine, public ProgramInputs
         auto& buffer = plan_.buffers_[*slot];
         // Attention scales Q in place. Store the destination as a read/write
         // dependency even when the expression does not list it as a leaf.
-        const bool scratch = node.op == Op::Into && buffer.role == Role::Temporary;
+        const bool scratch =
+            ModelProgram::writes_in_place(node.op) && buffer.role == Role::Temporary;
         const bool gradient = phase_ == Phase::Backward && buffer.role == Role::Gradient;
         const bool persistent = plan_.kernel_ && buffer.role == Role::Mutable;
         if (!scratch && !gradient && !persistent)
@@ -935,10 +989,36 @@ private:
     { EX_FAIL("model capture: unsupported to_matrix"); }
     exstl::Result<void> copy_from_impl(Tensor&, const Matrix&, bool) override
     { EX_FAIL("model capture: unsupported copy_from"); }
-    exstl::Result<Tensor> slice_rows_impl(const Tensor&, std::size_t, std::size_t) override
-    { EX_FAIL("model capture: unsupported slice_rows"); }
-    exstl::Result<void> insert_rows_impl(Tensor&, std::size_t, const Tensor&) override
-    { EX_FAIL("model capture: unsupported insert_rows"); }
+    // Contiguous row windows: the engine copies them, so the plan stores the
+    // interval and the frame re-checks the result shape like any other producer.
+    exstl::Result<Tensor> slice_rows_impl(const Tensor& src, std::size_t start_row,
+                                          std::size_t count) override
+    {
+        if (src.precision() != Precision::F32)
+            EX_FAIL("model capture: slice_rows requires FP32 operands（" + src.shape_str() + " " +
+                    precision_name(src.precision()) + "）");
+        if (!count || start_row > src.rows() || count > src.rows() - start_row)
+            EX_FAIL("model capture: slice_rows out of range（rows " + std::to_string(src.rows()) +
+                    "，start " + std::to_string(start_row) + "，count " + std::to_string(count) +
+                    "）");
+        Node node(Op::Slice);
+        node.params = {start_row, count};
+        return produce(std::move(node), {&src, 1}, {count, src.cols()});
+    }
+    exstl::Result<void> insert_rows_impl(Tensor& dst, std::size_t dst_start_row,
+                                         const Tensor& src) override
+    {
+        if (dst.precision() != Precision::F32 || src.precision() != Precision::F32)
+            EX_FAIL("model capture: insert_rows requires FP32 operands（dst " + dst.shape_str() +
+                    "，src " + src.shape_str() + "）");
+        if (dst.cols() != src.cols() || dst_start_row > dst.rows() ||
+            src.rows() > dst.rows() - dst_start_row)
+            EX_FAIL("model capture: insert_rows out of range（dst " + dst.shape_str() + "，start " +
+                    std::to_string(dst_start_row) + "，src " + src.shape_str() + "）");
+        Node node(Op::Insert);
+        node.params = {dst_start_row};
+        return update(std::move(node), {&src, 1}, dst);
+    }
     exstl::Result<Tensor> im2col_impl(const Tensor&, std::size_t, std::size_t, std::size_t,
                                       std::size_t, std::size_t, std::size_t, std::size_t,
                                       std::size_t) override
@@ -1003,10 +1083,21 @@ private:
         const Tensor args[] = {A, B, bias};
         return produce(std::move(node), args, shape);
     }
-    exstl::Result<void> add_inplace_impl(Tensor&, const Tensor&) override
-    { EX_FAIL("model capture: unsupported add_inplace"); }
-    exstl::Result<void> scale_inplace_impl(Tensor&, Scalar) override
-    { EX_FAIL("model capture: unsupported scale_inplace"); }
+    exstl::Result<void> add_inplace_impl(Tensor& A, const Tensor& B) override
+    {
+        if (A.precision() != Precision::F32 || B.precision() != Precision::F32 ||
+            A.rows() != B.rows() || A.cols() != B.cols())
+            EX_FAIL("model capture: add_inplace needs matching FP32 shapes（A " + A.shape_str() +
+                    "，B " + B.shape_str() + "）");
+        return update(Node(Op::AddInplace), {&B, 1}, A);
+    }
+    exstl::Result<void> scale_inplace_impl(Tensor& A, Scalar s) override
+    {
+        if (!std::isfinite(s)) EX_FAIL("model capture: non-finite scale on " + A.shape_str());
+        Node node(Op::ScaleInplace);
+        node.coeffs = {s};
+        return update(std::move(node), {}, A);
+    }
     exstl::Result<Tensor> scan_prefix_outer_impl(const Tensor&, const Tensor&, const Tensor&,
                                                  const Tensor&, const Tensor&, const Tensor&, bool,
                                                  std::size_t, std::size_t, bool, const Tensor&,
@@ -1019,17 +1110,59 @@ private:
     exstl::Result<Tensor> outer_col_impl(const Tensor&, const Tensor&, const Tensor&, std::size_t,
                                          bool, Precision) override
     { EX_FAIL("model capture: unsupported outer_col"); }
-    exstl::Result<Tensor> row_reduce_sum_impl(const Tensor&, Precision) override
-    { EX_FAIL("model capture: unsupported row_reduce_sum"); }
-    exstl::Result<Tensor> col_reduce_sum_impl(const Tensor&, Precision) override
-    { EX_FAIL("model capture: unsupported col_reduce_sum"); }
-    exstl::Result<Tensor> col_reduce_max_impl(const Tensor&, Precision) override
-    { EX_FAIL("model capture: unsupported col_reduce_max"); }
-    exstl::Result<Tensor> grouped_reduce_sum_impl(const Tensor&, std::size_t, std::size_t,
-                                                  Precision) override
-    { EX_FAIL("model capture: unsupported grouped_reduce_sum"); }
-    exstl::Result<Tensor> grouped_reduce_max_impl(const Tensor&, std::size_t, std::size_t,
-                                                  Precision) override
-    { EX_FAIL("model capture: unsupported grouped_reduce_max"); }
+    // Reductions keep their own entry: the engine accumulates in its own order,
+    // and col_reduce_max / grouped_reduce_sum have direct callers inside layers.
+    exstl::Result<Tensor> row_reduce_sum_impl(const Tensor& A, Precision P) override
+    {
+        if (P != Precision::F32 || A.precision() != Precision::F32)
+            EX_FAIL("model capture: row_reduce_sum requires FP32（" + A.shape_str() + " " +
+                    precision_name(A.precision()) + "）");
+        return produce(Node(Op::RowReduce), {&A, 1}, {A.rows(), 1});
+    }
+    exstl::Result<Tensor> col_reduce_sum_impl(const Tensor& A, Precision P) override
+    {
+        if (P != Precision::F32 || A.precision() != Precision::F32)
+            EX_FAIL("model capture: col_reduce_sum requires FP32（" + A.shape_str() + " " +
+                    precision_name(A.precision()) + "）");
+        return produce(Node(Op::ColReduce), {&A, 1}, {1, A.cols()});
+    }
+    exstl::Result<Tensor> col_reduce_max_impl(const Tensor& A, Precision P) override
+    {
+        if (P != Precision::F32 || A.precision() != Precision::F32)
+            EX_FAIL("model capture: col_reduce_max requires FP32（" + A.shape_str() + " " +
+                    precision_name(A.precision()) + "）");
+        return produce(Node(Op::ColReduceMax), {&A, 1}, {1, A.cols()});
+    }
+    static exstl::Result<void> check_groups_(const Tensor& x, std::size_t G, std::size_t R)
+    {
+        if (!G || !R || G > std::numeric_limits<std::size_t>::max() / R)
+            EX_FAIL("model capture: invalid group shape（G " + std::to_string(G) + "，R " +
+                    std::to_string(R) + "）");
+        if (x.rows() != G * R)
+            EX_FAIL("model capture: grouped reduce needs G*R rows（rows " +
+                    std::to_string(x.rows()) + "，G " + std::to_string(G) + "，R " +
+                    std::to_string(R) + "）");
+        return {};
+    }
+    exstl::Result<Tensor> grouped_reduce_sum_impl(const Tensor& x, std::size_t G, std::size_t R,
+                                                  Precision P) override
+    {
+        if (P != Precision::F32 || x.precision() != Precision::F32)
+            EX_FAIL("model capture: grouped_reduce_sum requires FP32（" + x.shape_str() + "）");
+        EX_TRY_CHECK(check_groups_(x, G, R));
+        Node node(Op::GroupedReduce);
+        node.params = {G, R};
+        return produce(std::move(node), {&x, 1}, {G, x.cols()});
+    }
+    exstl::Result<Tensor> grouped_reduce_max_impl(const Tensor& x, std::size_t G, std::size_t R,
+                                                  Precision P) override
+    {
+        if (P != Precision::F32 || x.precision() != Precision::F32)
+            EX_FAIL("model capture: grouped_reduce_max requires FP32（" + x.shape_str() + "）");
+        EX_TRY_CHECK(check_groups_(x, G, R));
+        Node node(Op::GroupedReduceMax);
+        node.params = {G, R};
+        return produce(std::move(node), {&x, 1}, {G, x.cols()});
+    }
 };
 } // namespace nn
