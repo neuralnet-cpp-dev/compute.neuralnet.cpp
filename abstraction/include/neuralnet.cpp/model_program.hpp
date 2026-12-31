@@ -65,7 +65,11 @@ private:
         GroupedReduce,
         GroupedReduceMax,
         AddInplace,
-        ScaleInplace
+        ScaleInplace,
+        // Window expansion and its adjoint: Conv2D / MaxPool2D / PatchEmbedding call
+        // them directly, and their own kernel is what the sequential path uses.
+        Im2col,
+        Col2im
     };
     enum class Role
     {
@@ -143,6 +147,9 @@ private:
             return {2, 0};
         case Op::ScaleInplace:
             return {0, 1};
+        case Op::Im2col:
+        case Op::Col2im:
+            return {8, 0};
         default:
             return {0, 0};
         }
@@ -404,6 +411,14 @@ class ModelFrame
         case Op::GroupedReduceMax:
             return engine_.grouped_reduce_max(args[0], node.params[0], node.params[1],
                                               Precision::F32);
+        case Op::Im2col:
+            return engine_.im2col(args[0], node.params[0], node.params[1], node.params[2],
+                                  node.params[3], node.params[4], node.params[5], node.params[6],
+                                  node.params[7]);
+        case Op::Col2im:
+            return engine_.col2im(args[0], node.params[0], node.params[1], node.params[2],
+                                  node.params[3], node.params[4], node.params[5], node.params[6],
+                                  node.params[7]);
         case Op::Into:
         case Op::Scatter:
         case Op::Insert:
@@ -1019,14 +1034,58 @@ private:
         node.params = {dst_start_row};
         return update(std::move(node), {&src, 1}, dst);
     }
-    exstl::Result<Tensor> im2col_impl(const Tensor&, std::size_t, std::size_t, std::size_t,
-                                      std::size_t, std::size_t, std::size_t, std::size_t,
-                                      std::size_t) override
-    { EX_FAIL("model capture: unsupported im2col"); }
-    exstl::Result<Tensor> col2im_impl(const Tensor&, std::size_t, std::size_t, std::size_t,
-                                      std::size_t, std::size_t, std::size_t, std::size_t,
-                                      std::size_t) override
-    { EX_FAIL("model capture: unsupported col2im"); }
+    // The window geometry is checked against the engine's own output formula:
+    // the epilogue does not verify OH/OW itself, so a wrong pair would silently
+    // read out of the declared domain.
+    static exstl::Result<void> check_window_(const char* op, std::size_t C, std::size_t H,
+                                             std::size_t W, std::size_t k, std::size_t stride,
+                                             std::size_t pad, std::size_t OH, std::size_t OW)
+    {
+        if (!C || !H || !W || !k || !stride || !OH || !OW)
+            EX_FAIL(std::string("model capture: ") + op + " needs positive C/H/W/k/stride/OH/OW");
+        if (C > std::numeric_limits<std::size_t>::max() / H / W)
+            EX_FAIL(std::string("model capture: ") + op + " input domain overflows（C " +
+                    std::to_string(C) + "，H " + std::to_string(H) + "，W " + std::to_string(W) +
+                    "）");
+        if (H + 2 * pad < k || W + 2 * pad < k)
+            EX_FAIL(std::string("model capture: ") + op +
+                    " window is larger than the padded input（H " + std::to_string(H) + "，W " +
+                    std::to_string(W) + "，k " + std::to_string(k) + "，pad " +
+                    std::to_string(pad) + "）");
+        if ((H + 2 * pad - k) / stride + 1 != OH || (W + 2 * pad - k) / stride + 1 != OW)
+            EX_FAIL(std::string("model capture: ") + op +
+                    " output size disagrees with (H,W,k,stride,pad)（OH " + std::to_string(OH) +
+                    "，OW " + std::to_string(OW) + "）");
+        return {};
+    }
+    exstl::Result<Tensor> im2col_impl(const Tensor& x, std::size_t C, std::size_t H, std::size_t W,
+                                      std::size_t k, std::size_t stride, std::size_t pad,
+                                      std::size_t OH, std::size_t OW) override
+    {
+        if (x.precision() != Precision::F32)
+            EX_FAIL("model capture: im2col requires FP32 operands（" + x.shape_str() + "）");
+        EX_TRY_CHECK(check_window_("im2col", C, H, W, k, stride, pad, OH, OW));
+        if (x.rows() != C * H * W)
+            EX_FAIL("model capture: im2col input must be (C*H*W, B)（" + x.shape_str() +
+                    "，C*H*W " + std::to_string(C * H * W) + "）");
+        Node node(Op::Im2col);
+        node.params = {C, H, W, k, stride, pad, OH, OW};
+        return produce(std::move(node), {&x, 1}, {C * k * k, x.cols() * OH * OW});
+    }
+    exstl::Result<Tensor> col2im_impl(const Tensor& col, std::size_t C, std::size_t H,
+                                      std::size_t W, std::size_t k, std::size_t stride,
+                                      std::size_t pad, std::size_t OH, std::size_t OW) override
+    {
+        if (col.precision() != Precision::F32)
+            EX_FAIL("model capture: col2im requires FP32 operands（" + col.shape_str() + "）");
+        EX_TRY_CHECK(check_window_("col2im", C, H, W, k, stride, pad, OH, OW));
+        if (col.rows() != C * k * k || col.cols() % (OH * OW))
+            EX_FAIL("model capture: col2im input must be (C*k*k, B*OH*OW)（" + col.shape_str() +
+                    "）");
+        Node node(Op::Col2im);
+        node.params = {C, H, W, k, stride, pad, OH, OW};
+        return produce(std::move(node), {&col, 1}, {C * H * W, col.cols() / (OH * OW)});
+    }
     // Direct primitives replay the entry that recorded them; the frame re-checks
     // the real result shape, so a wrong derivation cannot pass silently.
     exstl::Result<Tensor> matmul_impl(const Tensor& A, const Tensor& B, bool transA, bool transB,
