@@ -686,47 +686,23 @@ public:
         return Tensor::from_gpu(std::move(*r));
     }
 
-    // ── scatter_add_rows: 按 indices 把 grad 的行原子累加到 dst ──
-    // GPU-native 实现：使用 CAS 循环实现 float atomicAdd，无 PCIe 传输。
-    // Phase C2b：dst/grad 均 f16 且 f16 pipeline 可用 → 打包 half CAS 原生
-    // （dst 每 word 2 个 half、grad half 直读；indices 恒 float），免去为
-    // dst/grad 物化 f32 副本。任一非 f16 或无 pipeline → 引擎内边界 cast
-    // 回退（正确性不变）。
+    // ── scatter_add_rows: 按 indices 把 grad 的行累加到 dst ──
+    // GPU-native 实现（无 PCIe 传输）：目标行分带、带内每 (行,列) 唯一写者沿
+    // indices 升序累加 ⇒ 与 CPU 的逐条升序累加**逐位一致**，且重放结果不依赖
+    // 调度（无浮点原子操作，见 shaders/scatter_add.comp 的写者模型）。
+    // 非 f32 → 引擎内边界 cast 回退：f32 空间累加后**一次**舍入回存储精度，
+    // 与 CPU 同口径（原生打包 half 路径的整字 CAS 会一次命中一次舍入、并让
+    // 相邻半字的读写次序依赖调度，已删除）。
     [[nodiscard]] exstl::Result<void> scatter_add_rows_impl(Tensor& dst, const Tensor& indices,
                                                      const Tensor& grad) override
     {
         if (!dst.is_gpu()) EX_FAIL("scatter_add_rows: dst must be GPU tensor");
+        if (dst.precision() != Precision::F32 || grad.precision() != Precision::F32)
+            return scatter_add_rows_cast_(dst, indices, grad);
         auto idx_gpu = import(indices);
         EX_TRY_CHECK(idx_gpu);
         auto grad_gpu = import(grad);
         EX_TRY_CHECK(grad_gpu);
-        const bool f16_io = dst.precision() == Precision::F16 &&
-                            grad_gpu->precision() == Precision::F16 &&
-                            backend_->has(PipelineId::scatter_add_f16);
-        if (f16_io)
-        {
-            GpuTensor dst_ref = f16_view(dst);       // 局部保活（禁 &临时）
-            const GpuTensor grad_ref = f16_view(*grad_gpu);
-            return backend_->scatter_add_gpu(dst_ref, idx_gpu->gpu_tensor(), grad_ref,
-                                             /*f16_io=*/true);
-        }
-        if (dst.precision() == Precision::F16 || grad_gpu->precision() == Precision::F16)
-        {
-            // 引擎内 cast 回退：dst 若 f16 → cast_into 写回原存储（§8.3）
-            auto d32 = (dst.precision() == Precision::F16) ? cast(dst, Precision::F32)
-                                                           : exstl::Result<Tensor>(dst);
-            EX_TRY_CHECK(d32);
-            auto g32 = (grad_gpu->precision() == Precision::F16) ? cast(*grad_gpu, Precision::F32)
-                                                                 : exstl::Result<Tensor>(*grad_gpu);
-            EX_TRY_CHECK(g32);
-            auto g32_gpu = import(*g32);
-            EX_TRY_CHECK(g32_gpu);
-            auto r = backend_->scatter_add_gpu(d32->gpu_tensor(), idx_gpu->gpu_tensor(),
-                                               g32_gpu->gpu_tensor());
-            EX_TRY_CHECK(r);
-            if (dst.precision() == Precision::F16) return cast_into(*d32, dst);
-            return {};
-        }
         return backend_->scatter_add_gpu(dst.gpu_tensor(), idx_gpu->gpu_tensor(),
                                          grad_gpu->gpu_tensor());
     }

@@ -60,7 +60,6 @@ enum class PipelineId : std::uint8_t
     gather,
     gather_f16,
     scatter_add,
-    scatter_add_f16,
     im2col,
     im2col_f16,
     col2im,

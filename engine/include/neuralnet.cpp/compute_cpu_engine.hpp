@@ -417,17 +417,20 @@ private:
         const auto idx_span = idx.span();
         const auto grad_span = g.span();
 
+        const Scalar vocab_f = static_cast<Scalar>(vocab);
         for (std::size_t i = 0; i < num; ++i)
         {
-            const auto row_idx = static_cast<std::size_t>(idx_span[i]);
-            if (row_idx < vocab)
-            {
-                auto dst_row = dst_span.subspan(row_idx * D, D);
-                const auto grad_row = grad_span.subspan(i * D, D);
-                for (std::size_t c = 0; c < D; ++c)
-                    dst_row[c] += grad_row[c];
-            }
-            // 越界索引忽略
+            // 索引语义（与 GPU 的 scatter_add.comp 必须一致）：0 ≤ f < vocab 才参与，
+            // 行号按**截断**取整；NaN / 负值 / 越界一律跳过。先按 float 判域，避免
+            // 超范围 float→整数的未定义转换（也避免负值回绕成巨大行号）。
+            const Scalar f = idx_span[i];
+            if (!(f >= Scalar{0} && f < vocab_f)) continue;
+            const auto row_idx = static_cast<std::size_t>(f);
+            if (row_idx >= vocab) continue;
+            auto dst_row = dst_span.subspan(row_idx * D, D);
+            const auto grad_row = grad_span.subspan(i * D, D);
+            for (std::size_t c = 0; c < D; ++c)
+                dst_row[c] += grad_row[c];
         }
         return {};
     }

@@ -75,7 +75,7 @@
         X(matmul_tiled_f16) X(matmul_tiled_fine) X(matmul_tiled_wide) X(rearrange_3d) X(elementwise_v2) X(reduce) \
             X(reduce_f16) X(transpose) X(im2col) X(im2col_f16) X(col2im) X(col2im_f16)             \
                 X(group_reduce) X(group_reduce_f16) X(gather) X(transpose_f16) X(rearrange_3d_f16) \
-                    X(gather_f16) X(elementwise_v2_f16) X(scatter_add) X(scatter_add_f16)          \
+                    X(gather_f16) X(elementwise_v2_f16) X(scatter_add)                  \
                         X(scan_prefix_outer) X(scan_prefix_outer_f16) X(scan_suffix_outer)         \
                             X(scan_suffix_outer_f16) X(scan_prefix_outer_d32)                      \
                                 X(scan_prefix_outer_d32_f16) X(scan_prefix_outer_gen)              \
@@ -276,15 +276,6 @@
 #define NN_SPV_FN_scatter_add nn_scatter_add_spirv_bytecode
 #else
 #define NN_SPV_FN_scatter_add NN_SPV_FN_MISSING
-#endif
-
-// Phase C2b f16 原子累加变体（dst 打包 half CAS + grad half 直读；
-// capability 仅 StorageBuffer16BitAccess）
-#if __has_include("scatter_add_f16_spv.hpp")
-#include "scatter_add_f16_spv.hpp"
-#define NN_SPV_FN_scatter_add_f16 nn_scatter_add_f16_spirv_bytecode
-#else
-#define NN_SPV_FN_scatter_add_f16 NN_SPV_FN_MISSING
 #endif
 
 #if __has_include("scan_prefix_outer_spv.hpp")

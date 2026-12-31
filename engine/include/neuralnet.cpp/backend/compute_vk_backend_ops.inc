@@ -2537,43 +2537,43 @@ template <Precision P>
 }
 
 // ══════════════════════════════════════════════════════════════════
-// scatter_add_gpu — 按行索引原子累加梯度 (GPU-native)
+// scatter_add_gpu — 按行索引累加梯度 (GPU-native)
 //
 // dst: (vocab, D) 原地修改，indices: (num,), grad: (num, D)
 // dst[indices[i]][d] += grad[i][d]
-// 使用 CAS 循环实现 float atomicAdd
 //
-// Push Constants (12 bytes): vocab, D, num
+// 确定性：目标行**分带**，每带一个 workgroup，带内每个 (行, 列) 只有唯一写者，
+// 该写者沿 indices 升序只累加落到本带的行（累加序 = CPU 的逐条升序，逐位一致）。
+// 没有浮点原子操作——重复索引不再依赖调度次序。
+//
+// Push Constants (16 bytes): vocab, D, num, rows_per_band
 // Bindings: Dst(0), Indices(1), Grad(2)
-//
-// 注意：dst buffer 内容以 uint 视角访问用于 atomicCompSwap。
-// dst 初始值必须为合法 float 位模式（如 0x00000000 = 0.0f）。
-// f16_io（Phase C2b）：dst/grad 为 f16 存储——f16 shader 里 dst 每 uint
-// word 打包 2 个 half（CAS 覆盖整 word）、grad half 直读；indices 恒
-// float（行号 >2048 禁 f16）。pipeline 未创建时硬报错，调用方提前查
-// has(PipelineId::scatter_add_f16) 走引擎内 cast 回退。
 // ══════════════════════════════════════════════════════════════════
 [[nodiscard]] exstl::Result<void> scatter_add_gpu(GpuTensor& dst, const GpuTensor& indices,
-                                           const GpuTensor& grad, bool f16_io = false)
+                                                 const GpuTensor& grad)
 {
     if (!initialized_) EX_FAIL("GPU backend not initialized");
     if (!has(PipelineId::scatter_add)) EX_FAIL("scatter_add pipeline not available");
-    const VulkanPipeline& pipe = f16_io ? pipelines_.get(PipelineId::scatter_add_f16)
-                                        : pipelines_.get(PipelineId::scatter_add);
-    if (f16_io && !has(PipelineId::scatter_add_f16))
-        EX_FAIL("scatter_add f16 pipeline not available");
+    const VulkanPipeline& pipe = pipelines_.get(PipelineId::scatter_add);
     const uint32_t vocab = static_cast<uint32_t>(dst.rows());
     const uint32_t D = static_cast<uint32_t>(dst.cols());
     const uint32_t num = static_cast<uint32_t>(indices.rows() * indices.cols());
+    if (vocab == 0u || D == 0u || num == 0u) return {};
 
-    // 分配描述符集
-    // dst 使用 uint 视图用于原子操作
+    // 分工（只影响并行面，不影响结果）：行分带 × 列分块。列每 256 一 块（与
+    // local_size_x 一致 → 一个线程恰好一列，累加器留在寄存器里）；带数按
+    // "带 × 列块 ≈ 64 个 workgroup" 配平——每带都要重扫一遍索引表，带太多是
+    // 纯冗余，带太少则并行面不足（实测：D=128 取 64 带、D=768 取 21 带最好）。
+    const uint32_t col_blocks = (D + 255u) / 256u;
+    const uint32_t bands = std::max<uint32_t>(
+        1u, std::min<uint32_t>((vocab + 63u) / 64u, 64u / col_blocks));
+    const uint32_t rows_per_band = (vocab + bands - 1u) / bands;
+
     const VkBuffer bindings[3]{gpu_vk_impl(dst.buffer()), gpu_vk_impl(indices.buffer()), gpu_vk_impl(grad.buffer())};
     auto ds_r = alloc_desc_set_for(pipe.descriptor_layout(), bindings);
     EX_TRY_CHECK(ds_r);
     VkDescriptorSet desc_set = *ds_r;
 
-    // 获取 command buffer
     auto cmd_r = acquire_cmd();
     if (!cmd_r)
     {
@@ -2609,13 +2609,11 @@ template <Precision P>
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline_layout(), 0, 1,
                             &desc_set, 0, nullptr);
 
-    const uint32_t push_data[3] = {vocab, D, num};
+    const uint32_t push_data[4] = {vocab, D, num, rows_per_band};
     vkCmdPushConstants(cmd, pipe.pipeline_layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                        sizeof(push_data), push_data);
 
-    const uint32_t total = num * D;
-    const uint32_t wg_count = (total + 255) / 256;
-    ts_dispatch(cmd, "scatter_add", wg_count, 1, 1);
+    ts_dispatch(cmd, "scatter_add", bands, col_blocks, 1);
 
     // 输出屏障（dst 被修改，需要 memory barrier）
     {

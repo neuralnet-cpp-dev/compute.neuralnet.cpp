@@ -80,10 +80,10 @@ inline std::span<const PipelineSpec> GpuBackend::pipeline_specs()
         {PipelineId::gather, "gather", get_gather_spirv, 3, 3 * sizeof(std::uint32_t), R::always},
         {PipelineId::gather_f16, "gather_f16", get_gather_f16_spirv, 3, 3 * sizeof(std::uint32_t),
          R::needs_16bit_storage},
+        // scatter_add：3 个形状参数 + 每带行数（分带写者模型，见 shader 头）；
+        // 共享内存 = 前缀和 256×4 + 压实批 2048×4 + 两个计数器
         {PipelineId::scatter_add, "scatter_add", get_scatter_add_spirv, 3,
-         3 * sizeof(std::uint32_t), R::always},
-        {PipelineId::scatter_add_f16, "scatter_add_f16", get_scatter_add_f16_spirv, 3,
-         3 * sizeof(std::uint32_t), R::needs_16bit_storage},
+         4 * sizeof(std::uint32_t), R::always, 256u * 4u + 2048u * 4u + 8u},
         // im2col / col2im：9 个卷积窗口参数
         {PipelineId::im2col, "im2col", get_im2col_spirv, 2, 9 * sizeof(std::uint32_t), R::always},
         {PipelineId::im2col_f16, "im2col_f16", get_im2col_f16_spirv, 2, 9 * sizeof(std::uint32_t),

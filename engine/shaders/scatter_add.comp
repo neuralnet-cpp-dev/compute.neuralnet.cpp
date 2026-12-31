@@ -1,131 +1,147 @@
 // ── scatter_add.comp ──────────────────────────────────────────────────────
-// 纯原语：按行索引原子累加梯度（scatter_add_rows）
+// 纯原语：按行索引累加梯度（scatter_add_rows）
 //
-// 语义：
+// 语义（与 CPU 实现逐位相同，铁律 #8「并行化后结果必须与单线程逐字节一致」）：
 //   dst: (vocab, D)    — 读写，原地累加
 //   indices: (num,)    — 行索引（float 编码的整数）
 //   grad: (num, D)     — 待累加梯度
 //
-//   dst[indices[i]][d] += grad[i][d]
+//   dst[t][d] = (((old + grad[i0][d]) + grad[i1][d]) + ...)
+//   其中 t = indices[i]，i0 < i1 < ... 是 indices == t 的**原始位置升序**，
+//   old 恒为第一个入账项（= 上一轮留在 dst 里的旧梯度）。
 //
-// 短 FP32 索引表用首次命中的线程按输入顺序累加，包含 dst 的旧值。
-// 长表及打包 half 使用 CAS。重复行的 CAS 顺序受 GPU 调度影响，
-// 可能出现浮点舍入差异（docs/contributors/pitfalls.md §4.9）。
+// 写者模型（确定性来源）：
+//   二维分工 —— 目标行**分带**（workgroup.x）× 列**分块**（workgroup.y）。
+//   每个线程只拥有**一个** (列, 目标行集合)，按**原始位置升序**消费落到本带的
+//   索引。于是任意调度下每个元素的累加序列都是同一个，重放逐位相同：没有浮点
+//   原子操作、没有 CAS 重试、没有受调度影响的读写次序。累加器整个留在寄存器里
+//   （同一行连续命中时零存储器往返），只有换行才把上一个写回、再取下一行旧值。
+//
+//   索引表按批压实：一个 workgroup 的 256 个线程协作，把"落到本带"的索引按
+//   升序压进共享内存的一批（每 tile 用共享前缀和定位，固定轮次 = 确定性），
+//   之后所有列线程只遍历这一批。压实的扫描代价按 workgroup 计一次，而不是
+//   按线程计一次——否则带数 × 列数 × num 的冗余扫描会盖过真正的累加流量。
+//
+// 索引语义（与 CPU 的 scatter_add_rows_f32_ 必须一致）：
+//   float 值满足 0 ≤ f < vocab 才参与，行号按**截断**取整；NaN / 负值 / 越界
+//   （含超出 float 整数精度的大值）一律跳过——不做回绕、不静默落到第 0 行。
 //
 // 绑定布局：
-//   binding 0: dst (readwrite, coherent — float 数据以 uint 存储用于原子操作)
-//   binding 1: indices (readonly)
-//   binding 2: grad (readonly)
+//   binding 0: dst (readwrite float)
+//   binding 1: indices (readonly float)
+//   binding 2: grad (readonly float)
 //
-// Push Constants（12 bytes）：
-//   uint vocab — dst 行数
-//   uint D     — 列宽
-//   uint num   — indices 元素个数
+// Push Constants（16 bytes）：
+//   uint vocab         — dst 行数
+//   uint D             — 列宽
+//   uint num           — indices 元素个数
+//   uint rows_per_band — 每带的目标行数（最后一带可能不足）
 // ─────────────────────────────────────────────────────────────────────────
 
 #version 450
 
-// -DNN_SHADER_F16=1 → f16 存储变体（Phase C2）：
-//   dst = f16 存储 → 每 uint word 打包相邻 2 个 half（字节布局 half_idx*2
-//   = word*4 + sel*2，与线性 half 序一致），CAS 对整 word、并发更新靠重试
-//   收敛（每次重读 word 最新值；同 word 两 half 被不同线程写也正确）。
-//   每次成功写按 f16 舍入——dst 本就是 f16 存储，与"物化 f32 副本累加后
-//   一次性落回"相比只多中间舍入（梯度累加通常每行 <2 次命中，可忽略）。
-//   grad = float16_t 直读（f16→f32 精确）；indices 保持 float——行号
-//   （vocab 8208 > 2048）超出 f16 整数精度，禁转（同 gather 先例）。
-//   只需 storageBuffer16BitAccess（无 f16 算术/原子）。
-#if defined(NN_SHADER_F16)
-#extension GL_EXT_shader_16bit_storage : require
-#include "nn_f16_rne.glsl"
-#endif
-
 layout(local_size_x = 256) in;
 
-// dst 以 uint 声明，用于 atomicCompSwap 操作
-// f32 变体：float 数据位模式直接存储为 uint（IEEE 754 位兼容）
-// f16 变体：每 uint 打包 2 个 half（见上）
-layout(std430, binding = 0) coherent buffer BufDst     { uint  dst[];     };
-layout(std430, binding = 1) readonly buffer BufIndices  { float indices[]; };
-#if defined(NN_SHADER_F16)
-layout(std430, binding = 2) readonly buffer BufGrad     { float16_t grad[]; };
-#else
-layout(std430, binding = 2) readonly buffer BufGrad     { float grad[];    };
-#endif
+layout(std430, binding = 0) buffer BufDst      { float dst[];     };
+layout(std430, binding = 1) readonly buffer BufIndices { float indices[]; };
+layout(std430, binding = 2) readonly buffer BufGrad    { float grad[];    };
 
 layout(push_constant) uniform PushConstants {
     uint vocab;
     uint D;
     uint num;
+    uint rows_per_band;
 };
 
-// ── 基于 CAS 的 float atomicAdd ──────────────────────────────────────────
-// 兼容所有 Vulkan 1.0 设备，无需 VK_EXT_shader_atomic_float 扩展。
-void atomicAddFloat(uint idx, float val)
-{
-    uint old_v = dst[idx];
-    uint new_v;
-    while (true)
-    {
-        new_v = floatBitsToUint(uintBitsToFloat(old_v) + val);
-        uint prev = atomicCompSwap(dst[idx], old_v, new_v);
-        if (prev == old_v) break;
-        old_v = prev;
-    }
-}
+const uint WG       = 256u;
+const uint LIST_CAP = 2048u;   // 一批最多压这么多条（8 KB 共享）
+const uint NO_ROW   = 0xFFFFFFFFu;
 
-#if defined(NN_SHADER_F16)
-// f16 打包版：hidx = 线性 half 下标；word = hidx>>1（含 2 个 half），
-// sel = hidx&1（word 内半区）。CAS 覆盖整 word → 与相邻 half 的并发更新
-// 经重试收敛。
-void atomicAddHalf(uint hidx, float val)
-{
-    uint word = hidx >> 1;
-    uint sel = hidx & 1u;
-    uint old_v = dst[word];
-    uint new_v;
-    while (true)
-    {
-        vec2 h = unpackHalf2x16(old_v);
-        if (sel == 0u) h.x += val; else h.y += val;
-        // 写回前逐 lane RNE 预舍入：packHalf2x16 的舍入未被规范钉死，实测
-        // NVIDIA 驱动向零截断（Khronos Vulkan-Docs #1825）
-        new_v = packHalf2x16(vec2(nn_f16_rne(h.x), nn_f16_rne(h.y)));
-        uint prev = atomicCompSwap(dst[word], old_v, new_v);
-        if (prev == old_v) break;
-        old_v = prev;
-    }
-}
-#endif
+shared uint s_scan[WG];        // 本 tile 的"是否本带"包含式前缀和
+shared uint s_list[LIST_CAP];  // 一批压实后的索引（升序）
+shared uint s_count;           // 本批已压条数
+shared uint s_next;            // 下一批的 tile 起点
 
 void main()
 {
-    const uint flat_idx = gl_GlobalInvocationID.x;
-    const uint total = num * D;
-    if (flat_idx >= total) return;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lo = gl_WorkGroupID.x * rows_per_band;
+    if (lo >= vocab) return;   // 条件对整组一致 → 退出不会造成 barrier 分歧
+    const uint hi = min(lo + rows_per_band, vocab);
+    const uint c = gl_WorkGroupID.y * WG + tid;
+    const float vocab_f = float(vocab);
 
-    const uint i = flat_idx / D;  // 第 i 个索引
-    const uint d = flat_idx % D;  // 第 d 列
+    uint cur_row = NO_ROW;
+    precise float acc = 0.0f;
 
-    const uint row_idx = uint(indices[i]);
-    if (row_idx >= vocab) return;  // 越界跳过
-
-#if defined(NN_SHADER_F16)
-    atomicAddHalf(row_idx * D + d, float(grad[flat_idx]));
-#else
-    // Bound the duplicate search to two 32-row tiles. Each (row, column)
-    // has a single writer even when indices span multiple workgroups.
-    if (num <= 64u)
+    uint scan_from = 0u;
+    while (scan_from < num)
     {
-        for (uint j = 0u; j < i; ++j)
-            if (uint(indices[j]) == row_idx) return;
+        // ── 阶段 1：压实下一批（升序）──
+        // 只有当"整 tile 都放得下"才处理它，保证不会丢掉半 tile 的命中项。
+        if (tid == 0u)
+        {
+            s_count = 0u;
+            s_next = scan_from;
+        }
+        barrier();
+        while (s_next < num && s_count + WG <= LIST_CAP)
+        {
+            const uint base = s_next;
+            const uint i = base + tid;
+            uint inb = 0u;
+            if (i < num)
+            {
+                const float f = indices[i];
+                if (f >= 0.0f && f < vocab_f)
+                {
+                    const uint row = uint(f);
+                    if (row >= lo && row < hi) inb = 1u;
+                }
+            }
+            s_scan[tid] = inb;
+            barrier();
+            // Hillis-Steele 包含式前缀和：固定 log2(WG) 轮，与调度无关。
+            for (uint off = 1u; off < WG; off <<= 1u)
+            {
+                const uint v = (tid >= off) ? s_scan[tid - off] : 0u;
+                barrier();
+                s_scan[tid] = s_scan[tid] + v;
+                barrier();
+            }
+            const uint total = s_scan[WG - 1u];
+            const uint pos = s_count + s_scan[tid] - inb;
+            if (inb != 0u) s_list[pos] = i;   // 放得下由上面的 tile 级判据保证
+            if (tid == 0u)
+            {
+                s_count = s_count + total;
+                s_next = base + WG;
+            }
+            barrier();
+        }
+        const uint cnt = s_count;
+        const uint next_from = s_next;
+        barrier();
 
-        const uint offset = row_idx * D + d;
-        precise float sum = uintBitsToFloat(dst[offset]);
-        for (uint j = i; j < num; ++j)
-            if (uint(indices[j]) == row_idx) sum += grad[j * D + d];
-        dst[offset] = floatBitsToUint(sum);
-        return;
+        // ── 阶段 2：本组所有列线程按升序累加这一批 ──
+        if (c < D)
+        {
+            for (uint k = 0u; k < cnt; ++k)
+            {
+                const uint i = s_list[k];
+                const uint row = uint(indices[i]);   // 阶段 1 已判过域
+                if (row != cur_row)
+                {
+                    if (cur_row != NO_ROW) dst[cur_row * D + c] = acc;
+                    cur_row = row;
+                    acc = dst[row * D + c];          // 旧值先入
+                }
+                acc = acc + grad[i * D + c];
+            }
+        }
+        barrier();   // 下一批会覆写 s_list
+        scan_from = next_from;
     }
-    atomicAddFloat(row_idx * D + d, grad[flat_idx]);
-#endif
+
+    if (c < D && cur_row != NO_ROW) dst[cur_row * D + c] = acc;
 }
