@@ -17,9 +17,11 @@
 //     验收与后续融合 pass 使用（D03 的接线属于单独一步）。
 #include <cstdint>
 #include <optional>
+#include <vector>
 #include <span>
 
 #include "expr_fold.hpp"
+#include "expr_graph.hpp"
 #include "expr_spec.hpp"
 
 namespace nn::expr
@@ -120,6 +122,59 @@ namespace detail
     if (!match || k == 0) return std::nullopt;
     if (match->axis == ReduceAxis::Rows) return make_fold_logsumexp(k, linear());
     return make_fold_logsumexp(k, trans(col_stride));
+}
+
+// ── 图级识别：在录制出来的节点表里找出 lse 链（D03 图重写的前置）───────────
+// 只读：不改节点、不改依赖，返回三元组下标与归约长度 K（K 从链首的外部输入
+// 张量形状取，因为归约长度是运行期量、不在 spec 里）。重写（替换节点、改下游
+// 引用）由融合阶段单独做，本函数不参与。
+struct LseChainNodes
+{
+    std::size_t max_node = 0;
+    std::size_t sum_node = 0;
+    std::size_t lse_node = 0;
+    ReduceAxis axis = ReduceAxis::Rows;
+    std::uint32_t k = 0;
+};
+
+[[nodiscard]] inline std::vector<LseChainNodes>
+find_lse_chains(const std::vector<ExprGraphNode>& nodes)
+{
+    std::vector<LseChainNodes> out;
+    for (std::size_t lse = 0; lse < nodes.size(); ++lse)
+    {
+        const ExprGraphNode& final_node = nodes[lse];
+        if (final_node.dep_of_input.size() != 2) continue;
+        if (final_node.spec.views.size() != 2) continue;
+        const int max_idx = final_node.dep_of_input[0];
+        const int sum_idx = final_node.dep_of_input[1];
+        if (max_idx < 0 || sum_idx < 0) continue;
+        if (static_cast<std::size_t>(max_idx) >= nodes.size() ||
+            static_cast<std::size_t>(sum_idx) >= nodes.size())
+            continue;
+        const ExprGraphNode& sum_node = nodes[static_cast<std::size_t>(sum_idx)];
+        if (sum_node.dep_of_input.size() != 2) continue;
+        if (sum_node.dep_of_input[1] != max_idx) continue;
+        const ExprGraphNode& max_node = nodes[static_cast<std::size_t>(max_idx)];
+        const ExprSpec chain[3] = {max_node.spec, sum_node.spec, final_node.spec};
+        const auto match = match_stable_lse(chain);
+        if (!match) continue;
+        // K 从链首的输入张量取：归约长度是运行期量，spec 里只有视图参数。
+        std::uint32_t k = 0;
+        if (!max_node.input_tensors.empty() && max_node.input_tensors.front().valid())
+        {
+            const Tensor& src = max_node.input_tensors.front();
+            const std::size_t extent =
+                match->axis == ReduceAxis::Rows ? src.rows() : src.cols();
+            k = static_cast<std::uint32_t>(extent);
+        }
+        out.push_back(LseChainNodes{.max_node = static_cast<std::size_t>(max_idx),
+                                    .sum_node = static_cast<std::size_t>(sum_idx),
+                                    .lse_node = lse,
+                                    .axis = match->axis,
+                                    .k = k});
+    }
+    return out;
 }
 
 } // namespace nn::expr
