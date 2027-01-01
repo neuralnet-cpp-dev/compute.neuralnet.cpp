@@ -448,7 +448,11 @@ public:
         std::string reason;                 // 非空 = 不能分块，附最低需求
     };
 
-    [[nodiscard]] PositionBlockPlan position_block_plan(std::size_t capacity_bytes) const
+    // position_count = 调用方**声明**的位置数（0 = 不声明、不校验）。计划的 split
+    // 张量只给出列数，"列数就是位置数"无法由计划自证（本仓夹具里 rows*cols 与
+    // d_model*cols 会数值重合），所以位置数必须由调用方声明后才可证伪。
+    [[nodiscard]] PositionBlockPlan position_block_plan(std::size_t capacity_bytes,
+                                                         std::size_t position_count = 0) const
     {
         PositionBlockPlan out;
         // primitive region 没有 split 点，也就没有"损失之前的最后一个矩阵乘"，
@@ -476,8 +480,15 @@ public:
             out.reason = "位置轴为空（logits 没有位置列）";
             return out;
         }
-        // 0 = 不声明预算：不需要分块，也就没有拒绝理由。
+        // 0 = 不声明预算：不需要分块，也就没有拒绝理由（哨兵先短路，再谈声明一致性）。
         if (!capacity_bytes) return out;
+        if (position_count != 0 && position_count != cols)
+        {
+            out.reason = "split 张量列数（" + std::to_string(cols) + "）与声明的位置数（" +
+                         std::to_string(position_count) +
+                         "）不符——无法证明该轴是位置轴，分块推导拒绝";
+            return out;
+        }
         // 消费者要求整份输出时，预算连输出都放不下就没有任何可行分块。
         if (out.output_exposed && out.full_output_bytes > capacity_bytes)
         {
