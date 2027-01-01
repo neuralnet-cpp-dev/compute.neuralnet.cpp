@@ -541,6 +541,7 @@ void retire_reduce_partial_()
         // 非阻塞查询：vkWaitForFences(timeout=0) 返回 VK_SUCCESS
         // （已就绪）或 VK_TIMEOUT（未就绪）。VK_NOT_READY 是
         // vkGetFenceStatus 的返回值，vkWaitForFences 不使用它。
+        ++fence_polls_; // D05：轮询次数（分母），未完成的轮询也计入
         const VkResult rs = vkWaitForFences(device_.device(), 1, &frames_[i].fence, VK_TRUE, 0);
         if (rs == VK_ERROR_DEVICE_LOST)
         {
@@ -556,6 +557,7 @@ void retire_reduce_partial_()
                     std::to_string(static_cast<int>(rs)));
         if (rs == VK_SUCCESS)
         {
+            ++frames_reaped_; // D05：真正回收的帧数（fence_polls_ 的子集）
             auto rr = reap_frame(i, /*wait=*/false);
             EX_TRY_CHECK(rr);
         }

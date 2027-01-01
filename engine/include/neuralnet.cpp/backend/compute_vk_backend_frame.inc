@@ -28,6 +28,14 @@
     return serial != recording_serial_ && (!previous.in_flight || previous.recording != serial);
 }
 
+// D05：宿主侧等待与收割的次数摘要（与 pool_stats 同一条披露通道，纯计数、零时钟）。
+[[nodiscard]] std::string frame_stats() const
+{
+    return "fences=" + std::to_string(fence_polls_) + " reaped=" + std::to_string(frames_reaped_) +
+           " ring_waits=" + std::to_string(ring_waits_) +
+           " blocked=" + std::to_string(ring_wait_blocked_);
+}
+
 // ── 取下一帧并开始录制（begin_batch / flush_batch 共用）──────────
 // 环槽复用前等待：该帧若仍在飞行，等其 fence（这是唯一的常规等待点；
 // 环深度 N 限制 host 至多超前 N 帧）。
@@ -36,6 +44,10 @@
     const std::size_t i = frame_next_;
     frame_next_ = (i + 1) % PIPELINE_FRAMES;
 
+    // D05：环槽等待的次数口径。`in_flight` 在 reap 之前读——它正是"该槽还没
+    // 完成"的证据，也是 blocked 与无谓等待（已收割过的槽）的区分依据。
+    ++ring_waits_;
+    if (frames_[i].in_flight) ++ring_wait_blocked_;
     auto rr = reap_frame(i, /*wait=*/true);
     if (!rr)
     {

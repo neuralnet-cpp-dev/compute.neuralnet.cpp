@@ -111,6 +111,10 @@ private:
     using Slots = std::vector<ScratchSlot>;
     std::map<std::weak_ptr<const ModelProgram>, Slots, std::owner_less<>> program_scratch_;
     std::size_t scratch_hits_ = 0, scratch_allocations_ = 0;
+    // D05：槽忙回退次数。槽仍被在飞帧占用时 `acquire_program_scratch_impl` 不等、
+    // 不轮询，直接退回普通临时分配——这条路径此前不可观测，于是"跨帧槽到底命中
+    // 多少、退化多少"只能靠猜。计数零时钟，正式口径可用。
+    std::size_t scratch_busy_fallbacks_ = 0;
 
     void retire_programs_()
     {
@@ -127,7 +131,11 @@ private:
         auto& entry = slots[slot];
         // One cached copy per layout slot. If still busy, use the transient
         // path without waiting, polling Vulkan, or growing another ring.
-        if (!backend_->scratch_available(entry.frame, entry.recording)) return Tensor{};
+        if (!backend_->scratch_available(entry.frame, entry.recording))
+        {
+            ++scratch_busy_fallbacks_;
+            return Tensor{};
+        }
         if (!entry.value.valid())
         {
             EX_TRY(value, try_create_tensor(rows, cols, Precision::F32));
@@ -281,10 +289,14 @@ public:
         // 关键缺口——"Tensor 置空但 live 不降"的那部分账）。
         const std::string pd =
             " pending=" + std::to_string(backend_->pending_destroy_bytes() / (1024 * 1024)) + "MB";
-        return "persist{" + p + "} transient{" + t + "}" + pd +
+        // frames{}：D05 的宿主侧等待/收割次数（围栏轮询、回收帧、环槽等待及其
+        // 中真正阻塞的次数）。scratch 的 busy 是槽忙回退——命中率的反面。
+        return "persist{" + p + "} transient{" + t + "}" + pd + " frames{" +
+               backend_->frame_stats() + "}" +
                " scratch{plans=" + std::to_string(program_scratch_.size()) +
                " allocations=" + std::to_string(scratch_allocations_) +
-               " hits=" + std::to_string(scratch_hits_) + "}";
+               " hits=" + std::to_string(scratch_hits_) +
+               " busy=" + std::to_string(scratch_busy_fallbacks_) + "}";
     }
 
     // ── activation offload slab（持久复用缓冲） ───────────────────────

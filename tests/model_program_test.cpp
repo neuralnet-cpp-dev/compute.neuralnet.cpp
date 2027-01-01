@@ -3,6 +3,8 @@
 #include <neuralnet.cpp/expr_dsl.hpp>
 #include <exstl/error_macros.hpp>
 #include <array>
+#include <cstdio>
+#include <string>
 
 int main()
 {
@@ -110,8 +112,16 @@ int main()
 #ifdef NN_TEST_GPU
         if (policy == Scratch::FrameLocal)
         {
-            if (engine->pool_stats().find("scratch{plans=1 allocations=2 hits=22}") == std::string::npos)
-                return 34;
+            {
+                const std::string st = engine->pool_stats();
+                // D05: the host-side wait/reap counters must have an exit at all.
+                if (st.find("frames{fences=") == std::string::npos ||
+                    st.find("allocations=2 hits=22 busy=") == std::string::npos)
+                {
+                    std::fprintf(stderr, "[scratch0] %s\n", st.c_str());
+                    return 34;
+                }
+            }
             // The second execution cannot claim the same slots before submission.
             EX_UNWRAP(engine->begin_batch());
             for (int i = 0; i < 2; ++i)
@@ -121,7 +131,30 @@ int main()
                 input = std::move(output.front());
             }
             EX_UNWRAP(engine->end_batch());
-            if (engine->pool_stats().find("allocations=2 hits=24}") == std::string::npos) return 35;
+            {
+                const std::string st = engine->pool_stats();
+                if (st.find("allocations=2 hits=24 busy=") == std::string::npos)
+                {
+                    std::fprintf(stderr, "[scratch1] %s\n", st.c_str());
+                    return 35;
+                }
+                // Two executions inside one batch cannot both claim the slots: the
+                // first one's frame is still in flight, so the busy-slot fallback
+                // must have fired and been counted. A zero here means the fallback
+                // is silent again.
+                if (st.find("busy=0}") != std::string::npos)
+                {
+                    std::fprintf(stderr, "[scratch1-busy] %s\n", st.c_str());
+                    return 42;
+                }
+                // The ring has been cycled many times by now, so the fence poll
+                // counter cannot still read zero: a zero means polling is silent.
+                if (st.find("frames{fences=0 ") != std::string::npos)
+                {
+                    std::fprintf(stderr, "[scratch1-fence] %s\n", st.c_str());
+                    return 43;
+                }
+            }
             if (EX_UNWRAP(nn::download_vector(*engine, input))[0] != 0x1p70f) return 36;
             kernel.reset();
             EX_UNWRAP(engine->release_idle_pool_blocks());

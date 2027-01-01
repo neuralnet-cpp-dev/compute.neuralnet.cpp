@@ -701,8 +701,16 @@ private:
     std::size_t batch_frame_ = 0;        // 当前录制中的帧
     bool batch_has_ops_ = false;         // 当前帧是否已录制 op（空帧不提交）
     // 帧提交后是否立即非阻塞收割已完成帧（显存峰值优化，默认开；
-    // 历史调参变量 NN_NO_EARLY_REAP 已随实现收敛删除，2026-11）
+    // NN_NO_EARLY_REAP 置非空即关闭 —— 在 initialize() 里读一次并缓存，A/B 对照用）
     bool early_reap_enabled_ = true;
+    // D05 归因：宿主侧等待与收割的**次数**出口。只数次数、不读时钟——耗时属
+    // 诊断口径（探针门内），正式口径只报可复算的次数。四个量互为分母：
+    //   · fence_polls_ ≥ frames_reaped_（轮询未必已经完成）；
+    //   · ring_waits_ ≥ ring_wait_blocked_（取槽前都调等待，真正阻塞的才计）。
+    std::size_t fence_polls_ = 0; // 非阻塞围栏查询次数
+    std::size_t frames_reaped_ = 0; // 观察为已完成并回收的帧数
+    std::size_t ring_waits_ = 0; // 环槽取用前的阻塞等待调用次数
+    std::size_t ring_wait_blocked_ = 0; // 其中该槽确实仍在飞（真的等过）
     VkCommandBuffer batch_cmd_ = VK_NULL_HANDLE;  // 当前帧的 command buffer
 
     // ── 异步标量回读（非阻塞 loss 取值）─────────────────────────
