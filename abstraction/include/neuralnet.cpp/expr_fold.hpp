@@ -3,16 +3,17 @@
 // ═══════════════════════════════════════════════════════════════════════════
 //  expr_fold.hpp — 分块状态归约（FoldSpec）通用样例构造：fold v1（标量域）地基
 //
-//  本头只承载**与注意力无关**的通用 fold 样例，是 scan_exprs（AOT 收集
-//  dry-run）与 fused_gpu_test / expr_fold_test 对拍的**共享唯一来源**——
-//  各方必须构造出结构完全一致的 spec（key 一致），否则注册表查表未命中（走 JIT 兜底）。
-//  rowmax/rowsum/softmax_denom 三个 fold v1 样例不被 Layer 使用，保留为状态
-//  语义回归锚点；它们的**结构自登记**在文件末尾（`FoldAnchor`，扫描期，
-//  与 fold 值构造的既有约定一致——新增/改动样例无需改 scan_exprs）。
+//  本头只承载**与注意力无关**的通用 fold 样例，是 `src/expr_fold_test.cpp` 与
+//  归约识别/在线归约用例的**共享唯一来源**——各方必须构造出结构完全一致的
+//  spec（`expr_spec_key` 一致），否则各处面对的是不同结构（各自运行期 JIT 现编，
+//  数值仍对但 `.nnk` 缓存不共享）。
+//  rowmax/rowsum/softmax_denom/logsumexp/rowsum_tail 不被 Layer 使用，保留为状态
+//  语义与归约形态的回归锚点；GPU 首次执行时按结构 key 现编并落 `.nnk`，**没有
+//  构建期登记或扫描步骤**。
 //
 //  注意力的 fold 构造（make_fold_attn_o / AttnMaskKind）属于 Layer 侧的
-//  表达式文本（与 AOT 收集原则"表达式文本只出现在 Layer"一致），定义在
-//  compute_layer_attention.hpp，本头不包含任何注意力专属语义。
+//  表达式文本（表达式文本只出现在 Layer），定义在 compute_layer_attention.hpp，
+//  本头不包含任何注意力专属语义。
 //
 //  共同形状契约：输入 (rows, K)，输出 (rows, 1)；fold.k = K（形状参数）。
 //  三个样例的语义增量：
@@ -152,8 +153,8 @@ namespace nn::expr
 // body 与 softmax_denom **逐指令同构**（states 0=m/1=l、同 rescale 语义序：
 // 复用 make_fold_softmax_denom 的 body/状态/初值），只换两处：
 //   - 输入视图由调用方给出（linear = (rows,K) 直读；trans(stride) = 转置
-//     直读 (K,rows) 存储——如交叉熵沿词表行归约而 logits 为 (vocab,total)
-//     存储；视图 param 走 vp、不进 key → 一份登记覆盖所有形状）
+//     直读 (K,rows) 存储——如沿词表轴归约而 logits 为 (vocab,total) 存储；
+//     视图 param 走 vp、不进 key → 一份结构覆盖所有形状）
 //   - finalize 合成单值 lse = m + log(l)（= log Σ_k exp(x(row,k))，数值稳定：
 //     l ≥ 1 ⇒ log l 有限；dst 用临时寄存器，不覆写被读状态）
 // 参考语义：lse_final = log Σ_k exp(x(row,k) − max_k x) + max_k x
@@ -210,13 +211,3 @@ namespace nn::expr
 }
 
 } // namespace nn::expr
-
-// ═══════════════════════════════════════════════════════════════════════════
-//  扫描期自登记（AOT 收集）：本头三个 v1 样例的结构必须进扫描集合（GPU 对拍
-//  与 CPU 用同一构造），而它们不被 Layer 使用、没有别的消费方可以挂锚点 ——
-//  故由**定义方**在静态初始化期经 `FoldAnchor` 自登记：新增样例、改样例形状
-//  参数都无需改 scan_exprs（`logsumexp` 无自注册项：它只在 compute_loss.hpp
-//  的 CE 路径被构造，锚点由该消费方持有）。
-//  ⚠ `expr_dsl.hpp`（`FoldAnchor` 所在）只在本扫描段内包含：普通构建里本头
-//    仍只依赖 `expr_spec.hpp`（保持轻量）。
-// ═══════════════════════════════════════════════════════════════════════════
