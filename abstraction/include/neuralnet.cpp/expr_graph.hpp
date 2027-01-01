@@ -37,6 +37,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -1243,6 +1244,155 @@ enumerate_dispatch_candidates(const ExprGraph& g, std::span<const DispatchCut> b
             "边界切口 (" + std::to_string(cut.producer) + " → " + std::to_string(cut.consumer) +
                 ")");
     }
+    return out;
+}
+
+// ── 资源枚举与静态代价（D04 第二轮前半）──────────────────────────────────
+// 只吃 (图, 动作表)，只数**结构上确定**的量。四条设计线：
+//   · 不猜设备量：工作组大小、共享区、每线程活值、寄存器压力与溢出、并行度、编译
+//     与提交耗时一律不出现——它们要么依赖设备能力（第二轮后半的实测），要么依赖
+//     生成器实现细节（E02 的代价模型）。静态造出来的数不可复现，只会变成"按猜测
+//     调参"；同理不按模型名/层名/形状特判，估计只在图结构与动作表上取值。
+//   · 不重复判定：资源是否越限的唯一权威仍是 `dispatch_actions_legal` 的预算项；
+//     这里只**披露**每个动作的槽位/指令数，不重新判合法、也不改判据。
+//   · 前提是入参已合法：`actions` 应取自 `enumerate_dispatch_candidates`（那里的每
+//     张表都过判据）。本函数不校验覆盖/次序/依赖——重叠或漏项的输入会算出无意义
+//     的数，它不是校验器。
+//   · 排序用**偏序**而不是加权标量：真实总代价要给各维度定权重，而权重是设备相关
+//     的，只能来自实测（E02/E03）。给一个标量顺序键 = 把未测的权重编进默认路径，
+//     也就会"为了减少派发而强推融合"。`dominates()` 只在四项都不劣且至少一项更优
+//     时为真，因此"派发更少但边界物化更多"的两张表互不支配，留给实测裁决。
+//
+// 未知量（显式登记，不得当成已覆盖）：P1 链成员间的寄存器直读与 P2 写穿的存储流量
+// 记在动作内部，静态判不出融合产物走哪条路，故不计入任何字节数；每线程活值、共享
+// 区与寄存器溢出风险本函数不估计。
+struct DispatchActionResource
+{
+    int first_node = -1;   // members 首项（动作里最靠前的节点）
+    int tail = -1;         // 动作输出节点（FusedKernel::tail）
+    std::size_t nodes = 0;
+    std::size_t input_slots = 0;   // spec.views.size()（上限 EXPR_MAX_INPUTS）
+    std::size_t const_slots = 0;   // spec.consts.size()（上限 EXPR_MAX_CONSTS）
+    std::size_t instrs = 0;        // spec.instrs.size()（上限 EXPR_MAX_INSTRS）
+    std::uint64_t external_read_bytes = 0;  // 读图外输入：外部张量网格 × 精度字节
+    std::uint64_t output_write_bytes = 0;   // 本动作输出：动作网格 × 精度字节
+};
+
+struct DispatchCostEstimate
+{
+    std::vector<DispatchActionResource> actions;   // 与入参同序同长
+    std::size_t dispatch_count = 0;                 // == actions.size()
+    std::size_t total_instrs = 0;                   // 各动作指令数之和
+    std::size_t boundary_edges = 0;                 // 跨动作依赖边数
+    std::uint64_t boundary_bytes = 0;        // 边界上的**单份**物化字节（每个 producer 一次）
+    std::uint64_t boundary_read_bytes = 0;   // 消费者重读边界值的字节（按边累加）
+    std::uint64_t external_read_bytes = 0;
+    std::uint64_t output_write_bytes = 0;
+
+    // Pareto 偏序：四维（派发数 / 指令数 / 边界物化 / 外部读写）都不劣且至少一维更优。
+    // 无权重、无阈值，故不表达"哪个更快"，只表达"哪个不必实测就能排除"。
+    [[nodiscard]] bool dominates(const DispatchCostEstimate& other) const noexcept
+    {
+        const std::uint64_t flow = boundary_bytes + boundary_read_bytes;
+        const std::uint64_t io = external_read_bytes + output_write_bytes;
+        const std::uint64_t other_flow = other.boundary_bytes + other.boundary_read_bytes;
+        const std::uint64_t other_io = other.external_read_bytes + other.output_write_bytes;
+        const bool no_worse = dispatch_count <= other.dispatch_count &&
+                              total_instrs <= other.total_instrs && flow <= other_flow &&
+                              io <= other_io;
+        const bool better = dispatch_count < other.dispatch_count ||
+                            total_instrs < other.total_instrs || flow < other_flow || io < other_io;
+        return no_worse && better;
+    }
+};
+
+// 一个网格的存储字节数；算术溢出与"非存储精度"都显式拒绝（不饱和、不静默归零）。
+[[nodiscard]] inline exstl::Result<std::uint64_t>
+dispatch_grid_bytes(std::size_t rows, std::size_t cols, Precision prec)
+{
+    const std::size_t bpp = precision_bytes(prec);
+    if (bpp == 0)
+        EX_FAIL(std::string("代价估计遇到非存储精度：") + precision_name(prec) +
+                "（保留值/T1_58 不是张量存储精度，字节数无定义）");
+    constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
+    const std::uint64_t r = static_cast<std::uint64_t>(rows);
+    const std::uint64_t c = static_cast<std::uint64_t>(cols);
+    if (c != 0 && r > kMax / c)
+        EX_FAIL("代价估计的网格算术溢出：" + std::to_string(rows) + " × " + std::to_string(cols));
+    const std::uint64_t elems = r * c;
+    if (elems > kMax / bpp)
+        EX_FAIL("代价估计的字节数算术溢出：" + std::to_string(elems) + " 元素 × " + std::to_string(bpp));
+    return elems * static_cast<std::uint64_t>(bpp);
+}
+
+[[nodiscard]] inline exstl::Result<DispatchCostEstimate>
+estimate_dispatch_cost(const ExprGraph& g, std::span<const FusedKernel> actions)
+{
+    DispatchCostEstimate out;
+    out.actions.reserve(actions.size());
+
+    // 节点输出字节按**图节点**算（= 该节点作为其动作 tail 时的输出规模）。边界两侧
+    // 的字节必须用同一份口径，否则"切一刀多多少物化"没法配对比较。
+    std::vector<std::uint64_t> node_bytes(g.nodes.size(), 0);
+    for (std::size_t i = 0; i < g.nodes.size(); ++i)
+    {
+        EX_TRY(nb, dispatch_grid_bytes(g.nodes[i].rows, g.nodes[i].cols, g.nodes[i].prec));
+        node_bytes[i] = *nb;
+    }
+
+    std::vector<std::int64_t> action_of(g.nodes.size(), -1);
+    for (std::size_t k = 0; k < actions.size(); ++k)
+        for (const int m : actions[k].members)
+            if (m >= 0 && static_cast<std::size_t>(m) < g.nodes.size())
+                action_of[static_cast<std::size_t>(m)] = static_cast<std::int64_t>(k);
+
+    // 边界 producer 去重：一个 producer 的输出被多个动作/多槽读，物化只有一份。
+    std::vector<std::uint8_t> boundary_producer(g.nodes.size(), 0);
+
+    for (std::size_t k = 0; k < actions.size(); ++k)
+    {
+        const FusedKernel& a = actions[k];
+        DispatchActionResource r;
+        r.first_node = a.members.empty() ? -1 : a.members.front();
+        r.tail = a.tail;
+        r.nodes = a.members.size();
+        r.input_slots = a.spec.views.size();
+        r.const_slots = a.spec.consts.size();
+        r.instrs = a.spec.instrs.size();
+        EX_TRY(ow, dispatch_grid_bytes(a.rows, a.cols, a.prec));
+        r.output_write_bytes = *ow;
+
+        for (const FusedKernelInput& in : a.inputs)
+        {
+            if (in.node >= 0)
+            {
+                const auto pi = static_cast<std::size_t>(in.node);
+                if (pi < g.nodes.size() && action_of[pi] == static_cast<std::int64_t>(k))
+                    continue;   // 动作内输入：融合产物的内部流量，静态判不出形态
+                ++out.boundary_edges;
+                if (pi < g.nodes.size())
+                {
+                    out.boundary_read_bytes += node_bytes[pi];
+                    if (boundary_producer[pi] == 0)
+                    {
+                        boundary_producer[pi] = 1;
+                        out.boundary_bytes += node_bytes[pi];
+                    }
+                }
+            }
+            else if (in.external.valid())
+            {
+                EX_TRY(eb, dispatch_grid_bytes(in.external.rows(), in.external.cols(),
+                                               in.external.precision()));
+                r.external_read_bytes += *eb;
+            }
+        }
+        out.external_read_bytes += r.external_read_bytes;
+        out.output_write_bytes += r.output_write_bytes;
+        out.total_instrs += r.instrs;
+        out.actions.push_back(r);
+    }
+    out.dispatch_count = actions.size();
     return out;
 }
 
