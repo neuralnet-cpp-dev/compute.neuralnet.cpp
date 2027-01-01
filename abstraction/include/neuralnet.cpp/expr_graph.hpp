@@ -323,6 +323,11 @@ namespace fused
 
 } // namespace fused
 
+// ── 切口（D04）：一条依赖边 (producer, consumer) ────────────────────────
+// 语义 = "consumer 从这里起不再与 producer 同 dispatch"。producer 恒是更早的节点
+// （依赖边只能指向已录制节点），所以不需要方向归一。
+using DispatchCut = std::pair<int, int>;
+
 // ── 顺序隐患（RV-03）：同目标存储的写序必须**显式**保序 ────────────────────
 // IR-C 的融合与执行期重排只认显式依赖边（virtual_tag）。有一类顺序关系在纯
 // 数据流图里**看不见**，一旦被分组/重排打破就会静默改变语义：
@@ -506,7 +511,11 @@ struct DispatchLegality
 // ── 融合分析（IR-C 核心，纯函数） ───────────────────────────────────────
 // 贪心按节点序：维护"当前打开的 kernel"（其末尾节点为 tail）。节点 i 若
 // 满足"并入"条件则并入，否则新开 kernel。
-[[nodiscard]] inline std::vector<FusedKernel> fuse_expr_graph(const ExprGraph& g)
+// `forced_cuts`（D04 切点枚举）：强制这两节点**不得**同 kernel。它与顺序隐患对
+// 融合决策的作用相同（都要求分开），差别只在切口不要求动作间保序——切口是依赖
+// 边，保序已由依赖本身给出。默认空 = 既有融合决策逐字不变。
+[[nodiscard]] inline std::vector<FusedKernel> fuse_expr_graph(
+    const ExprGraph& g, std::span<const DispatchCut> forced_cuts = {})
 {
     std::vector<FusedKernel> kernels;
     if (g.nodes.empty()) return kernels;
@@ -519,12 +528,18 @@ struct DispatchLegality
 
     // RV-03：顺序隐患边（同目标写序 / WAR）——有隐患关系的两个节点**不得**合进
     // 同一 kernel：同一 dispatch 内的多次写，其先后不再由 kernel 执行序决定。
-    const std::vector<std::pair<int, int>> order_edges = dst_order_constraints(g);
-    const auto has_hazard = [&order_edges](int a, int b) -> bool
+    // D04 的强制切口并进同一张表：两者对融合的含义相同（必须分开）。
+    std::vector<std::pair<int, int>> must_separate = dst_order_constraints(g);
+    must_separate.insert(must_separate.end(), forced_cuts.begin(), forced_cuts.end());
+    std::sort(must_separate.begin(), must_separate.end());
+    must_separate.erase(std::unique(must_separate.begin(), must_separate.end()),
+                        must_separate.end());
+    const auto must_separate_pair = [&must_separate](int a, int b) -> bool
     {
         if (a == b) return false;
         if (a > b) std::swap(a, b);
-        return std::binary_search(order_edges.begin(), order_edges.end(), std::make_pair(a, b));
+        return std::binary_search(must_separate.begin(), must_separate.end(),
+                                  std::make_pair(a, b));
     };
 
     // ── 尝试把节点 bi 并入当前 kernel（cur） ───────────────────────────
@@ -536,9 +551,9 @@ struct DispatchLegality
         const ExprSpec& A = cur.spec;   // 当前复合 spec（含 tail 及之前节点）
         const ExprSpec& Bs = B.spec;
 
-        // 0) RV-03：与已并入成员有顺序隐患 → 不合组（保序优先于省 dispatch）
+        // 0) RV-03：与已并入成员有顺序隐患（或 D04 强制切口）→ 不合组（保序优先于省 dispatch）
         for (const int m : cur.members)
-            if (has_hazard(m, bi)) return false;
+            if (must_separate_pair(m, bi)) return false;
 
         // 0a) 图外持有保护（pitfalls §2.6 / 模式 I）：当前 tail 若是目标传递
         //   节点（dst_id != 0，输出存储 = 图外持久句柄持有的既有张量，如优化器
@@ -815,7 +830,7 @@ struct DispatchLegality
             {
                 // RV-03：先检查顺序隐患——有隐患的节点不得进入同一分量
                 // （同一 kernel 内的写序不再由 kernel 执行序决定）
-                if (has_hazard(d, static_cast<int>(i))) continue;
+                if (must_separate_pair(d, static_cast<int>(i))) continue;
                 uf_parent[static_cast<std::size_t>(std::max(ra, rb))] =
                     std::min(ra, rb);   // 小根为根：确定性
             }
@@ -876,9 +891,9 @@ struct DispatchLegality
         const ExprGraphNode& B = g.nodes[bi];
         const ExprSpec& Bs = B.spec;
         if (Bs.instrs.empty() || Bs.matmul || Bs.fold) return false;
-        // RV-03：同目标写序 / WAR 隐患的两端不合组（见 has_hazard 的说明）
+        // RV-03：同目标写序 / WAR 隐患的两端不合组（见 must_separate_pair 的说明）
         for (const int m : mem0)
-            if (has_hazard(m, static_cast<int>(bi))) return false;
+            if (must_separate_pair(m, static_cast<int>(bi))) return false;
         const auto member_idx = [&](int dep) -> int
         {
             for (std::size_t m = 0; m < mem0.size(); ++m)
@@ -1070,6 +1085,163 @@ struct DispatchLegality
         (void)open_kernel(i, /*comp=*/false);
     }
     return kernels;
+}
+
+// ── 切点枚举（D04 第二轮：枚举合法切点，先证合法再谈代价）──────────────────
+// 产物是**动作表候选**。每张表都由现有的融合生产者（`fuse_expr_graph`，融合决策的
+// 唯一真源）按切口重新产出——本函数不拼 spec、不判合法性，合法性一律交
+// `dispatch_actions_legal`（唯一权威）。所以"三个生产者、一个产物、一个判据"里的
+// 生产者仍然只有一份，这里只是**选**切哪条边。
+//
+// 切口 = 一条依赖边：consumer 从此不再与 producer 同 dispatch，改为读 producer 的
+// 输出**缓冲**（融合时它本来可以是寄存器）。因此只枚举"融合器本来可能把值留在
+// 寄存器里"的边；其余边没有候选，各有记录：
+//   · 该边在整段融合的划分里已跨动作 → `already_separate`（切与不切同表，不是失败）；
+//   · 值有多个读者 → `rejected`：分量组内部切口未实现（中间值已由写穿物化）；
+//   · producer 是落盘写（`dst_id != 0`）→ `rejected`：融合器本就必须在此断开。
+//
+// 未实现（显式登记，不得当成已通过）：① 多条切口**联合**枚举——一次只试一条边
+// （再切需要在上一步结果的图上重跑，当前接口只吃图不吃动作表）；② P2 分量组内部
+// 的切口；③ 输入域逆推与 tile 级再切分（第二轮后半与第三轮）。
+enum class DispatchCandidateKind : std::uint8_t
+{
+    WholeFusion,   // 现有融合器的答案（不加任何强制切口）
+    PerNode,       // 退化基线：一节点一动作（判据恒过，找不到证明时的落点）
+    BoundaryCut,   // 沿一条依赖边再切一刀
+};
+
+// 一个候选 = 一张完整的动作表 + 它是怎么来的。
+struct DispatchCandidate
+{
+    DispatchCandidateKind kind = DispatchCandidateKind::WholeFusion;
+    DispatchCut cut{-1, -1};   // 仅 BoundaryCut 有意义
+    std::vector<FusedKernel> actions;
+};
+
+// 没有成为候选的边；`reason` 是第一处条件（预筛不枚举，或判据拒绝）。
+struct DispatchRejection
+{
+    DispatchCut cut{-1, -1};
+    std::string reason;
+};
+
+struct DispatchEnumeration
+{
+    // 两类基线都会被产出，且**每张表都过了判据**（外来的候选也按同一条契约读）。
+    // 两表相同时按去重规则只留第一张（整段融合）——因此 `candidates` 至少一张，且
+    // 这唯一一张仍是"找不到证明时的落点"；重复不会把回退表弄丢。
+    std::vector<DispatchCandidate> candidates;
+    std::vector<DispatchRejection> rejected;
+    std::vector<DispatchCut> already_separate;   // 该边本来就不是动作内部边
+    std::size_t duplicate_tables = 0;            // 与更早候选完全同表（已去重）
+};
+
+[[nodiscard]] inline DispatchEnumeration enumerate_dispatch_candidates(const ExprGraph& g)
+{
+    DispatchEnumeration out;
+    if (g.nodes.empty()) return out;
+
+    // 依赖边（确定性：按消费者节点序、按输入槽序；同一对 (producer, consumer) 只留一条）
+    std::vector<DispatchCut> edges;
+    for (std::size_t i = 0; i < g.nodes.size(); ++i)
+        for (const int dep : g.nodes[i].dep_of_input)
+            if (dep >= 0) edges.emplace_back(dep, static_cast<int>(i));
+    std::sort(edges.begin(), edges.end());
+    edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+
+    // 每个值的读者数：单读者是切口能"省掉一次物化"的前提。
+    std::vector<std::vector<int>> consumers(g.nodes.size());
+    for (std::size_t i = 0; i < g.nodes.size(); ++i)
+        for (const int dep : g.nodes[i].dep_of_input)
+            if (dep >= 0) consumers[static_cast<std::size_t>(dep)].push_back(static_cast<int>(i));
+
+    const auto same_table = [](const std::vector<FusedKernel>& a,
+                               const std::vector<FusedKernel>& b)
+    {
+        if (a.size() != b.size()) return false;
+        for (std::size_t k = 0; k < a.size(); ++k)
+            if (a[k].members != b[k].members) return false;
+        return true;
+    };
+    // 同一张表只留一份：重复是候选表语义（去重），不是失败。
+    const auto admit = [&out, &same_table](DispatchCandidate&& c)
+    {
+        for (const DispatchCandidate& prior : out.candidates)
+            if (same_table(prior.actions, c.actions))
+            {
+                ++out.duplicate_tables;
+                return;
+            }
+        out.candidates.push_back(std::move(c));
+    };
+    // 唯一合法性权威：生产者交出的每张表都过判据，非法即如实记录第一处条件。
+    const auto judge_and_admit = [&g, &out, &admit](DispatchCandidate&& c, std::string origin)
+    {
+        const DispatchLegality legal = dispatch_actions_legal(g, c.actions);
+        if (!legal.legal)
+        {
+            out.rejected.push_back(
+                DispatchRejection{c.cut, std::move(origin) + "：" + legal.reason});
+            return;
+        }
+        admit(std::move(c));
+    };
+
+    // 基线 ①：现有融合器的答案。
+    const std::vector<FusedKernel> whole = fuse_expr_graph(g);
+    judge_and_admit(DispatchCandidate{DispatchCandidateKind::WholeFusion, {-1, -1}, whole},
+                    "整段融合");
+
+    // 基线 ②：一节点一动作。把每条依赖边都当切口即可——融合器的每条拼入路径都要求
+    // "被拼节点经依赖边读当前 tail"（P1 的 tail_slots / 分量组的并查集），因此全被拒。
+    judge_and_admit(
+        DispatchCandidate{DispatchCandidateKind::PerNode, {-1, -1}, fuse_expr_graph(g, edges)},
+        "逐节点");
+
+    // 该边在整段融合的划分里是否已跨动作。
+    const auto crosses_actions = [&whole](int a, int b) -> bool
+    {
+        int ka = -1, kb = -1;
+        for (std::size_t k = 0; k < whole.size(); ++k)
+            for (const int m : whole[k].members)
+            {
+                if (m == a) ka = static_cast<int>(k);
+                if (m == b) kb = static_cast<int>(k);
+            }
+        return ka >= 0 && kb >= 0 && ka != kb;
+    };
+
+    for (const DispatchCut& cut : edges)
+    {
+        const auto producer = static_cast<std::size_t>(cut.first);
+        if (crosses_actions(cut.first, cut.second))
+        {
+            out.already_separate.push_back(cut);
+            continue;
+        }
+        const std::size_t readers = consumers[producer].size();
+        if (readers != 1)
+        {
+            out.rejected.push_back(
+                DispatchRejection{cut, "切口值有 " + std::to_string(readers) +
+                                           " 个读者：分量组内部的切口未实现"
+                                           "（中间值已由写穿物化）"});
+            continue;
+        }
+        if (g.nodes[producer].dst_id != 0)
+        {
+            out.rejected.push_back(
+                DispatchRejection{cut, "producer 是目标传递节点（compute_into 落盘），"
+                                       "融合器本就必须在此断开"});
+            continue;
+        }
+        const std::span<const DispatchCut> one_cut(&cut, 1);
+        judge_and_admit(DispatchCandidate{DispatchCandidateKind::BoundaryCut, cut,
+                                          fuse_expr_graph(g, one_cut)},
+                        "边界切口 (" + std::to_string(cut.first) + " → " +
+                            std::to_string(cut.second) + ")");
+    }
+    return out;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
