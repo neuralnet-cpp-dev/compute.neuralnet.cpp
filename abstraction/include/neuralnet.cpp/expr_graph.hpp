@@ -1321,7 +1321,8 @@ dispatch_grid_bytes(std::size_t rows, std::size_t cols, Precision prec)
         EX_FAIL("代价估计的网格算术溢出：" + std::to_string(rows) + " × " + std::to_string(cols));
     const std::uint64_t elems = r * c;
     if (elems > kMax / bpp)
-        EX_FAIL("代价估计的字节数算术溢出：" + std::to_string(elems) + " 元素 × " + std::to_string(bpp));
+        EX_FAIL("代价估计的字节数算术溢出：" + std::to_string(elems) + " 元素 × " +
+                std::to_string(bpp));
     return elems * static_cast<std::uint64_t>(bpp);
 }
 
