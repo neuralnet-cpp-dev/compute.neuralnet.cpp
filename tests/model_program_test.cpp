@@ -155,6 +155,30 @@ int main()
                     return 43;
                 }
             }
+            // Coverage matrix: a second program of identical layout must not
+            // alias the first one's slots. The slot key is the program
+            // instance (a weak ownership handle), not the shape - two models of
+            // the same size are different slot owners.
+            {
+                auto rec2 = std::make_shared<nn::ModelRecorder>(Scratch::FrameLocal);
+                auto seed2 = rec2->create_tensor(2, 1);
+                EX_UNWRAP(rec2->begin_kernel({&seed2, 1}, {}, 0));
+                auto a2 = twice(*rec2, seed2);
+                auto b2 = twice(*rec2, a2);
+                auto sealed2 = rec2->seal_kernel({&b2, 1});
+                if (!sealed2) return 44;
+                auto kernel2 = *sealed2;
+                auto input2 =
+                    EX_UNWRAP(nn::upload_span(*engine, 2, 1, nn::Precision::F32, numbers));
+                auto frame2 = EX_UNWRAP(nn::ModelFrame::bind(kernel2, *engine, {&input2, 1}));
+                (void)EX_UNWRAP(frame2.execute());
+                const std::string two = engine->pool_stats();
+                if (two.find("scratch{plans=2 ") == std::string::npos)
+                {
+                    std::fprintf(stderr, "[scratch2-plans] %s\n", two.c_str());
+                    return 45;
+                }
+            }
             if (EX_UNWRAP(nn::download_vector(*engine, input))[0] != 0x1p70f) return 36;
             kernel.reset();
             EX_UNWRAP(engine->release_idle_pool_blocks());
