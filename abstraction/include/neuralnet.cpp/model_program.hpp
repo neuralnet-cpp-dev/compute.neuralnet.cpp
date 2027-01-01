@@ -427,6 +427,78 @@ public:
     std::size_t backward_count() const { return nodes_.size() - split_; }
     std::span<const Slot> saved_slots() const { return saved_; }
     std::size_t scatter_count() const { return std::ranges::count(nodes_, Op::Scatter, &Node::op); }
+
+    // ── D02-①：位置分块推导（**只推导与拒绝，不执行分块**）──────────────────
+    // 判据来自三件事：① 独立的位置轴 = split 点 logits 槽的列（每个位置一整列
+    // 类别分数，位置之间不共享归约）；② 完整类别归约 = 一列里的全部行
+    // （rows = 词表行数，类别方向不可切）；③ 消费者集合 = results_（外部可观察
+    // 输出）。因此可切的只有位置方向，且**外部可观察输出必须保真**：logits 一旦
+    // 进结果集合，半块输出无法拼回调用方要求的整张量 ⇒ 只能整份物化。
+    //
+    // 本函数不改计划、不分配、不执行；返回的是"能切多宽/切几块"或"为什么不能切
+    // 以及最低需要多少字节"。capacity_bytes = 0 表示不声明预算（不需要分块）。
+    struct PositionBlockPlan
+    {
+        std::size_t axis = 0;               // 位置轴长度（= logits 的列数）
+        std::size_t block = 0;              // 每块位置数；0 = 不分块
+        std::size_t blocks = 0;             // 块数；0 = 不分块
+        std::size_t block_output_bytes = 0; // 每块输出字节（block == 0 时为 0）
+        std::size_t full_output_bytes = 0;  // 整份输出字节 = 类别行 × 位置 × 元素字节
+        bool output_exposed = false;        // logits 在 results_ 里（调用方可见）
+        std::string reason;                 // 非空 = 不能分块，附最低需求
+    };
+
+    [[nodiscard]] PositionBlockPlan position_block_plan(std::size_t capacity_bytes) const
+    {
+        PositionBlockPlan out;
+        // primitive region 没有 split 点，也就没有"损失之前的最后一个矩阵乘"，
+        // 位置轴无从确定。
+        if (kernel_)
+        {
+            out.reason = "计划没有可切分的位置轴（primitive region 没有 split 点）";
+            return out;
+        }
+        const auto [rows, cols] = buffers_[logits_].shape;
+        out.axis = cols;
+        out.output_exposed = std::ranges::find(results_, logits_) != results_.end();
+        // 先校验类别行本身：rows 为 0 让下面的除法失去定义，rows 落不进元素
+        // 字节域则乘法溢出。
+        if (!rows || rows > std::numeric_limits<std::size_t>::max() / sizeof(Scalar))
+        {
+            out.reason = "类别行装不满一个位置（rows = " + std::to_string(rows) + "）";
+            return out;
+        }
+        const std::size_t row_bytes = rows * sizeof(Scalar);
+        constexpr auto kMax = std::numeric_limits<std::size_t>::max();
+        out.full_output_bytes = cols > kMax / row_bytes ? kMax : cols * row_bytes;
+        if (!cols)
+        {
+            out.reason = "位置轴为空（logits 没有位置列）";
+            return out;
+        }
+        // 0 = 不声明预算：不需要分块，也就没有拒绝理由。
+        if (!capacity_bytes) return out;
+        // 消费者要求整份输出时，预算连输出都放不下就没有任何可行分块。
+        if (out.output_exposed && out.full_output_bytes > capacity_bytes)
+        {
+            out.reason = "外部要求完整输出，预算连输出都放不下（最低需要 " +
+                         std::to_string(out.full_output_bytes) + " 字节）";
+            return out;
+        }
+        const std::size_t block = capacity_bytes / row_bytes;
+        if (!block)
+        {
+            out.reason = "预算不足一个位置的完整类别行（最低需要 " + std::to_string(row_bytes) +
+                         " 字节/位置）";
+            return out;
+        }
+        // 整份输出一次放得下 ⇒ 没有切分收益，按不分块回答。
+        if (block >= cols) return out;
+        out.block = block;
+        out.block_output_bytes = block * row_bytes;
+        out.blocks = cols / block + (cols % block ? 1 : 0);
+        return out;
+    }
 };
 
 // Execution state is single-use. The session owns the command batch. A failed
