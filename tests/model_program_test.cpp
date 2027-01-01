@@ -216,7 +216,11 @@ int main()
     auto grad = capture->create_tensor(3, 2);
     const nn::TensorRef params[]{table}, grads[]{grad};
     EX_UNWRAP(capture->begin(ids, params, grads));
-    if (capture->slice_rows(table, 0, 1)) return 1;
+    // Slicing a parameter is a supported capture op (Op::Slice): the plan keeps
+    // the interval and every frame re-checks the result shape like any other
+    // producer. What must fail is an op on a tensor the recorder never
+    // classified - that is what the clone line below pins down.
+    if (!capture->slice_rows(table, 0, 1)) return 1;
     if (capture->clone(capture->create_tensor(1, 1))) return 2;
     auto logits = EX_UNWRAP(capture->gather_rows(table, ids));
     auto saved = EX_UNWRAP(capture->clone(ids));
