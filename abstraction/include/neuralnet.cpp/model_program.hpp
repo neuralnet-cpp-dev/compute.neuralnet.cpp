@@ -24,6 +24,36 @@ class ModelProgram
     friend class ModelFrame;
 public:
     enum class Scratch { Separate, Reuse, FrameLocal };
+
+    // 每个值的用途。公开：生命期谱（D01）要用它解释"这块存储是谁的"。
+    enum class Role
+    {
+        Input,
+        Parameter,
+        Gradient,
+        Mutable,
+        Stream,
+        Temporary,
+        Upstream
+    };
+
+    // 只读生命期谱的一行。字节按计划元素类型 f32 计（计划只录 f32）；
+    // first_write 是把它写出来的节点下标（输入/参数/绑定为 0），
+    // last_read 是最后一次读取的节点下标（与 workspace 规划同源）。
+    struct ValueLifetime
+    {
+        std::size_t slot = 0;
+        Role role = Role::Temporary;
+        std::size_t rows = 0;
+        std::size_t cols = 0;
+        std::size_t bytes = 0;
+        std::size_t first_write = 0;
+        std::size_t last_read = 0;
+        bool pinned = false;       // 生命周期被钉住（结果/视图源/split 跨界）
+        bool frame_local = false;  // 由跨帧槽承接
+        bool saved = false;        // 进 saved_slots（导数保存）
+    };
+
     struct Workspace
     {
         std::size_t peak_live_bytes = 0;
@@ -31,6 +61,10 @@ public:
         std::size_t reuses = 0;
         std::size_t frame_slots = 0;
         std::size_t frame_bytes = 0;
+        // 汇总（与 scratch 策略无关）：值个数 / 被钉住的字节 / 导数保存字节。
+        std::size_t values = 0;
+        std::size_t pinned_bytes = 0;
+        std::size_t saved_bytes = 0;
     };
 
 private:
@@ -75,16 +109,6 @@ private:
         ScanPrefix,
         ScanSuffix,
         OuterCol
-    };
-    enum class Role
-    {
-        Input,
-        Parameter,
-        Gradient,
-        Mutable,
-        Stream,
-        Temporary,
-        Upstream
     };
 
     struct Shape
@@ -276,6 +300,18 @@ private:
             buffer.frame_slot = workspace_.frame_slots++;
             workspace_.frame_bytes += buffer.shape.rows * buffer.shape.cols * sizeof(Scalar);
         }
+        // 汇总（与 scratch 策略无关）：值个数、被钉住的字节、导数保存字节。
+        // 每次规划都从 0 重算，plan_workspace 重复调用不会累加。
+        workspace_.values = 0;
+        workspace_.pinned_bytes = 0;
+        workspace_.saved_bytes = 0;
+        const auto spectrum = value_lifetimes();
+        workspace_.values = spectrum.size();
+        for (const auto& value : spectrum)
+        {
+            if (value.pinned) workspace_.pinned_bytes += value.bytes;
+            if (value.saved) workspace_.saved_bytes += value.bytes;
+        }
     }
 
     ModelProgram() = default;
@@ -283,6 +319,44 @@ private:
 public:
     const Workspace& workspace() const noexcept { return workspace_; }
     Scratch scratch_policy() const noexcept { return scratch_; }
+
+    // 只读生命期谱（D01-①）：每个值的用途、大小、最早写、最晚读与钉住原因。
+    // 不改计划、不做分配；调用方用它解释 Workspace 的峰值与复用来源。
+    [[nodiscard]] std::vector<ValueLifetime> value_lifetimes() const
+    {
+        const auto life = lifetimes();
+        std::vector<std::size_t> first(buffers_.size(), 0);
+        std::vector<bool> written(buffers_.size(), false);
+        for (std::size_t i = 0; i < nodes_.size(); ++i)
+        {
+            const auto slot = nodes_[i].output;
+            if (slot >= first.size() || written[slot]) continue;
+            first[slot] = i;
+            written[slot] = true;
+        }
+        std::vector<bool> is_saved(buffers_.size(), false);
+        for (auto slot : saved_) is_saved[slot] = true;
+
+        std::vector<ValueLifetime> out;
+        out.reserve(buffers_.size());
+        for (std::size_t slot = 0; slot < buffers_.size(); ++slot)
+        {
+            const auto& buffer = buffers_[slot];
+            ValueLifetime value;
+            value.slot = slot;
+            value.role = buffer.role;
+            value.rows = buffer.shape.rows;
+            value.cols = buffer.shape.cols;
+            value.bytes = buffer.shape.rows * buffer.shape.cols * sizeof(Scalar);
+            value.first_write = first[slot];
+            value.last_read = life[slot].end;
+            value.pinned = life[slot].pinned;
+            value.frame_local = buffer.frame_slot.has_value();
+            value.saved = is_saved[slot];
+            out.push_back(value);
+        }
+        return out;
+    }
     std::size_t forward_count() const { return split_; }
     std::size_t node_count() const { return nodes_.size(); }
     // 原语参数表（唯一真源）：原语标签 → 位置参数个数。
