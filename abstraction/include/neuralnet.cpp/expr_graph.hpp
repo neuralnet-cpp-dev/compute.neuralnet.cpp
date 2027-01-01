@@ -404,6 +404,105 @@ namespace fused
     return {};
 }
 
+// ── 派发动作表的合法性判据（D04：先证明合法，再谈代价）──────────────────
+// 一个动作 = 一次派发（`FusedKernel.members` 是它的节点集，按录制序）。本函数是
+// **纯判据**：只吃 (图, 动作表)，不看形状、名字、任务身份，也不排队——它回答
+// "这张划分在依赖与资源上是否可执行"，不回答"这样切快不快"（那是代价模型的
+// 事，且必须在本函数说 legal 之后才轮到）。四条硬条件，任一不满足即非法，
+// 返回**第一处**失败条件（含动作/节点下标）：
+//   ① 覆盖：每个节点恰好属于一个动作（不重不漏）；
+//   ② 动作内次序：members 必须是节点序递增（kernel 内的执行序就是成员序，倒置
+//      等于把"先读后写"变成"先写后读"，而同一 dispatch 内没有任何墙挡着）；
+//   ③ 数据依赖：节点必须排在他的每个依赖之后（同动作看成员序，跨动作看动作序）；
+//   ④ 顺序隐患（`dst_order_constraints`）：两端**不得**同动作，且动作序必须保序——
+//      这条与 validate_dst_order 同源，但这里是事前判据、那边是运行时兜底；
+//   ⑤ 预算：每个动作自己的输入槽 / 常量槽 / 指令数在 `EXPR_MAX_*` 内。单节点
+//      超限不是切分能修的问题，因此也报非法，不静默放行。
+struct DispatchLegality
+{
+    bool legal = true;
+    std::string reason;  // legal == false 时的第一处失败条件
+};
+
+[[nodiscard]] inline DispatchLegality dispatch_actions_legal(const ExprGraph& g,
+                                                            std::span<const FusedKernel> actions)
+{
+    const std::size_t n = g.nodes.size();
+    // ① 覆盖 + ② 动作内次序：同时建 节点 → (动作, 成员位) 的反查表。
+    std::vector<std::int64_t> action_of(n, -1);
+    std::vector<std::int64_t> member_of(n, -1);
+    for (std::size_t k = 0; k < actions.size(); ++k)
+    {
+        const FusedKernel& a = actions[k];
+        if (a.members.empty())
+            return DispatchLegality{false, "动作 " + std::to_string(k) + " 没有成员"};
+        for (std::size_t m = 0; m < a.members.size(); ++m)
+        {
+            const int node = a.members[m];
+            if (node < 0 || static_cast<std::size_t>(node) >= n)
+                return DispatchLegality{false,
+                                        "动作 " + std::to_string(k) + " 的节点下标越界：" +
+                                            std::to_string(node)};
+            const auto ni = static_cast<std::size_t>(node);
+            if (action_of[ni] >= 0)
+                return DispatchLegality{false,
+                                        "节点 " + std::to_string(node) + " 同时属于动作 " +
+                                            std::to_string(action_of[ni]) + " 与 " +
+                                            std::to_string(k)};
+            if (m > 0 && a.members[m - 1] >= node)
+                return DispatchLegality{false,
+                                        "动作 " + std::to_string(k) + " 的成员序非递增（" +
+                                            std::to_string(a.members[m - 1]) + " → " +
+                                            std::to_string(node) + "），动作内执行序会倒置"};
+            action_of[ni] = static_cast<std::int64_t>(k);
+            member_of[ni] = static_cast<std::int64_t>(m);
+        }
+        // ⑤ 预算：一个动作自己的资源面（与融合器的拼接前提同一组上限）。
+        if (a.spec.views.size() > EXPR_MAX_INPUTS)
+            return DispatchLegality{false, "动作 " + std::to_string(k) + " 输入槽超预算"};
+        if (a.spec.consts.size() > EXPR_MAX_CONSTS)
+            return DispatchLegality{false, "动作 " + std::to_string(k) + " 常量槽超预算"};
+        if (a.spec.instrs.size() > EXPR_MAX_INSTRS)
+            return DispatchLegality{false, "动作 " + std::to_string(k) + " 指令数超预算"};
+    }
+    for (std::size_t i = 0; i < n; ++i)
+        if (action_of[i] < 0)
+            return DispatchLegality{false, "节点 " + std::to_string(i) + " 没有被任何动作覆盖"};
+
+    // ③ 数据依赖：依赖必须严格排在消费者之前。
+    for (std::size_t j = 0; j < n; ++j)
+        for (const int dep : g.nodes[j].dep_of_input)
+        {
+            if (dep < 0) continue;  // 空占位输入槽
+            const auto di = static_cast<std::size_t>(dep);
+            if (di >= n)
+                return DispatchLegality{false, "节点 " + std::to_string(j) + " 的依赖越界"};
+            const std::int64_t ka = action_of[di], kb = action_of[j];
+            if (ka < kb) continue;  // 依赖在更早的动作 → 保序
+            if (ka == kb && member_of[di] < member_of[j]) continue;
+            return DispatchLegality{false,
+                                    "节点 " + std::to_string(dep) + " 未排在消费者 " +
+                                        std::to_string(j) + " 之前"};
+        }
+
+    // ④ 顺序隐患：两端不得同动作，且动作序保序（与 validate_dst_order 判据同源）。
+    for (const auto& [i, j] : dst_order_constraints(g))
+    {
+        const auto ia = static_cast<std::size_t>(i), ja = static_cast<std::size_t>(j);
+        const std::int64_t ka = action_of[ia], kb = action_of[ja];
+        if (ka == kb)
+            return DispatchLegality{false,
+                                    "顺序隐患两端同动作：节点 " + std::to_string(i) + " 与 " +
+                                        std::to_string(j) + "（同一 dispatch 内的写序无墙可依）"};
+        if (ka > kb)
+            return DispatchLegality{false,
+                                    "顺序隐患动作序被倒置：节点 " + std::to_string(i) +
+                                        " 的动作 " + std::to_string(ka) + " 晚于 " +
+                                        std::to_string(j) + " 的动作 " + std::to_string(kb)};
+    }
+    return DispatchLegality{};
+}
+
 // ── 融合分析（IR-C 核心，纯函数） ───────────────────────────────────────
 // 贪心按节点序：维护"当前打开的 kernel"（其末尾节点为 tail）。节点 i 若
 // 满足"并入"条件则并入，否则新开 kernel。
