@@ -2012,8 +2012,9 @@ public:
     }
 
     // ── fold 段求值（标量域 + 双域；CPU 正确性基准）─────────────
-    // 调用约定：经 eval_expr 进入——输出网格 (rows, out_cols)（out_cols =
-    //   vec_state_len 或 1，cols 参数必须等于它）；普通输入 (rows, K)、
+    // 调用约定：经 eval_expr 进入——声明网格 = 输出网格；标量折叠 (L,1) 与
+    //   (1,L) 两个方向等价（expr::fold_out_grid 是这条契约的唯一真源，GPU 派发
+    //   同用），向量折叠只能是 (L, out_cols)；普通输入 (fold_rows, K)、
     //   fold.matmul 的 A/B 按 MatmulSpec 布局、vecacc.b 按 (K, vec) 行主序。
     // 执行模型（键域与 GLSL 生成器同构）：
     //   - 行标量态/标量类寄存器 = 每行一值、跨块持久；元素类临时 = 块内每
@@ -2022,15 +2023,20 @@ public:
     //   - 块内有效列 valid = min(BLOCK, K-k0) 天然 gate 尾块越界
     //   - 向量域：finalize 逐 (row, d∈[0,out_cols)) 求值 → 输出
     [[nodiscard]] exstl::Result<void> eval_fold_impl(const ExprSpec& spec, std::span<const Tensor> inputs,
-                                              std::size_t rows, std::size_t cols, bool vector_out,
-                                              Tensor& output)
+                                              std::size_t decl_rows, std::size_t decl_cols,
+                                              bool vector_out, Tensor& output)
     {
         if (vector_out) EX_FAIL("eval_fold: vector_out not expected (fold outputs via eval_expr)");
         const FoldSpec& f = *spec.fold;
         const std::size_t K = f.k;
         const std::size_t out_cols = (f.vec_state_len > 0) ? f.vec_state_len : 1;
-        if (cols != out_cols)
-            EX_FAIL("eval_fold: cols must equal fold output width (vec_state_len or 1)");
+        // 声明网格只在这一行兑现：下游一律用 fold_rows（独立归约条数）——
+        //   声明行数不再进入任何循环或形状校验，方向差异到此为止。
+        const std::optional<FoldOutGrid> grid = fold_out_grid(f, decl_rows, decl_cols);
+        if (!grid)
+            EX_FAIL("eval_fold: output grid must be (fold_rows, out_cols) or (1, fold_rows) "
+                    "for scalar fold");
+        const std::size_t fold_rows = grid->rows;
         // ── P10-③ 域簿记：body 域槽（body Input / f.matmul A·B / vecacc.b）与
         //   尾链域槽（顶层 instrs 的 Input）——尾链独占槽按输出网格校验、
         //   body 槽（或无人引用的旧槽）按既有 (rows, K) 规则校验、两域皆用则
@@ -2089,13 +2095,13 @@ public:
             {
                 if (vk == ExprViewKind::Linear || vk == ExprViewKind::HeadGroup)
                 {
-                    if (t.rows() != rows || t.cols() != out_cols)
-                        EX_FAIL("eval_fold: tail input shape mismatch (expect (rows, out_cols))");
+                    if (t.rows() != fold_rows || t.cols() != out_cols)
+                        EX_FAIL("eval_fold: tail input shape mismatch (expect (fold_rows, out_cols))");
                 }
                 else if (vk == ExprViewKind::RowBroadcast)
                 {
-                    if (!(t.rows() == rows && t.cols() == 1))
-                        EX_FAIL("eval_fold: tail RowBroadcast input must be (rows, 1)");
+                    if (!(t.rows() == fold_rows && t.cols() == 1))
+                        EX_FAIL("eval_fold: tail RowBroadcast input must be (fold_rows, 1)");
                 }
                 else if (vk == ExprViewKind::ColBroadcast)
                 {
@@ -2105,7 +2111,7 @@ public:
                 else if (vk == ExprViewKind::Transpose)
                 {
                     const std::size_t stride = spec.views[k].param;
-                    if (stride == 0 || (out_cols - 1) * stride + rows > t.size())
+                    if (stride == 0 || (out_cols - 1) * stride + fold_rows > t.size())
                         EX_FAIL("eval_fold: tail Transpose input addressing out of range");
                 }
                 else if (vk == ExprViewKind::BatchMod)
@@ -2145,7 +2151,8 @@ public:
                 const bool tr = is_a ? (mm.transA != 0) : (mm.transB != 0);
                 const std::size_t batch = mm.batch;
                 const std::size_t mm_k = mm.k;
-                const std::size_t m_per = (batch > 0 && rows % batch == 0) ? rows / batch : rows;
+                const std::size_t m_per =
+                    (batch > 0 && fold_rows % batch == 0) ? fold_rows / batch : fold_rows;
                 // 形状按 MatmulSpec 布局核对（同 eval_expr_impl 的 matmul 分支）：
                 //   A: trans0 → (rows, mm_k)；trans1 → (batch*mm_k, m_per)
                 //   B: trans0 → (batch*mm_k, K)；trans1 → (batch*K, mm_k)
@@ -2153,7 +2160,7 @@ public:
                 const std::size_t nb_a = batch / gqa_ratio_of(spec, mm.a_input);
                 const std::size_t nb_b = batch / gqa_ratio_of(spec, mm.b_input);
                 const std::size_t er =
-                    is_a ? (tr ? nb_a * mm_k : rows) : (tr ? nb_b * K : nb_b * mm_k);
+                    is_a ? (tr ? nb_a * mm_k : fold_rows) : (tr ? nb_b * K : nb_b * mm_k);
                 const std::size_t ec = is_a ? (tr ? m_per : mm_k) : (tr ? mm_k : K);
                 if (t.rows() != er || t.cols() != ec)
                     EX_FAIL("eval_fold: fold matmul input shape mismatch");
@@ -2169,14 +2176,14 @@ public:
                 EX_FAIL("eval_fold: view outside supported scope");
             const bool is_trans = (vk == ExprViewKind::Transpose);
             if (!is_vecb && !is_tag_table && !is_rowvec && !is_trans &&
-                (t.rows() != rows || t.cols() != K))
-                EX_FAIL("eval_fold: input shape mismatch (expect (rows, fold.k))");
+                (t.rows() != fold_rows || t.cols() != K))
+                EX_FAIL("eval_fold: input shape mismatch (expect (fold_rows, fold.k))");
             if (is_trans)
             {
                 // 转置读：(rows, K) 网格读 (K, rows) 存储——与 matmul 输入同
                 //   精神的"定向放宽"（形状元数据不设假设，只做寻址越界守卫）
                 const std::size_t stride = spec.views[k].param;
-                if (stride == 0 || (K - 1) * stride + rows > t.size())
+                if (stride == 0 || (K - 1) * stride + fold_rows > t.size())
                     EX_FAIL("eval_fold: Transpose input addressing out of range");
             }
             if (is_tag_table && t.rows() != 1)
@@ -2196,8 +2203,8 @@ public:
                 if (t.cols() < need)
                     EX_FAIL("eval_fold: tag table cols out of range (BatchMod/BatchCol)");
             }
-            if (is_rowvec && !(t.rows() == rows && t.cols() == 1))
-                EX_FAIL("eval_fold: RowBroadcast input must be (rows, 1)");
+            if (is_rowvec && !(t.rows() == fold_rows && t.cols() == 1))
+                EX_FAIL("eval_fold: RowBroadcast input must be (fold_rows, 1)");
             spans.push_back(t.cpu_matrix().span());
         }
         // vecacc.b：(batch·K, vec_state_len) 行主序（行 = batch 全局键
@@ -2222,7 +2229,7 @@ public:
         const MatmulSpec* fmm = f.matmul ? &*f.matmul : nullptr;
         const std::size_t mm_batch = fmm ? fmm->batch : 1;
         const std::size_t m_per =
-            (fmm && mm_batch > 0 && rows % mm_batch == 0) ? rows / mm_batch : rows;
+            (fmm && mm_batch > 0 && fold_rows % mm_batch == 0) ? fold_rows / mm_batch : fold_rows;
 
         // fold matmul 段：预计算整张 C(row, gk) = Σ_d opA·opB，复用分块 + 并行 +
         //   向量化的 span 内核（原逐元素点积是全库最慢的 GEMM 形态，且同一
@@ -2247,7 +2254,7 @@ public:
         {
             const std::size_t inner = fmm.k;
             const std::size_t n_out = K;
-            out = Matrix(rows, n_out);
+            out = Matrix(fold_rows, n_out);
             auto mm_span = out.span();
             // 单块调度：A 行片 [m0,m0+mt) × B 列片 [j0,j0+nt) → c（行步长 nt）。
             //   非 tri_skip 时 m0=0/j0=0/mt=m_per/nt=n_out，与旧路径参数逐一相同。
@@ -2397,14 +2404,14 @@ public:
         Span out = output.cpu_matrix().span();
         // 行间完全独立（状态 / 元素临时 / 归约槽 / 行向量态都在行首复位），
         // 逐位一致 ⇒ 行是天然的并行单元。按行段分片、每片用本线程的持久
-        // scratch（见 run_rows）；分片边界只由 rows/n_chunks 决定（与调度无关），
-        // 门控按 rows*K（fold body 每元素含多条指令，比裸逐元素重一个量级）。
+        // scratch（见 run_rows）；分片边界只由 fold_rows/n_chunks 决定（与调度无关），
+        // 门控按 fold_rows*K（fold body 每元素含多条指令，比裸逐元素重一个量级）。
         constexpr std::size_t kFoldParallelMinWork = 65536;
         constexpr std::size_t kFoldRowsPerChunk = 8;
         std::size_t n_chunks = 1;
-        if (rows >= 2 && K > 0 && rows * K >= kFoldParallelMinWork)
+        if (fold_rows >= 2 && K > 0 && fold_rows * K >= kFoldParallelMinWork)
         {
-            n_chunks = std::min(exstl::global_thread_pool().size(), rows / kFoldRowsPerChunk);
+            n_chunks = std::min(exstl::global_thread_pool().size(), fold_rows / kFoldRowsPerChunk);
             if (n_chunks < 1) n_chunks = 1;
         }
         const auto run_rows = [&](std::size_t r_begin, std::size_t r_end)
@@ -2623,15 +2630,15 @@ public:
         };
         if (n_chunks <= 1)
         {
-            run_rows(0, rows);
+            run_rows(0, fold_rows);
         }
         else
         {
             using RowRange = std::pair<std::size_t, std::size_t>;
             std::vector<RowRange> ranges;
             ranges.reserve(n_chunks);
-            const std::size_t base = rows / n_chunks;
-            const std::size_t rem = rows % n_chunks;
+            const std::size_t base = fold_rows / n_chunks;
+            const std::size_t rem = fold_rows % n_chunks;
             std::size_t off = 0;
             for (std::size_t c = 0; c < n_chunks; ++c)
             {

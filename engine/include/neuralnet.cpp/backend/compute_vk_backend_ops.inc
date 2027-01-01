@@ -279,6 +279,21 @@ run_fused_gpu(const std::string& shader_name,
         EX_FAIL("run_fused_gpu: fold 调用约定 cols（=输出列数 out_cols）必须 > 0");
     // （形状无关：out_cols 不做 shader 侧比对——veclen 不进 key，同一
     //   shader 服务任意 d_k，PC vector_out 槽按调用方 cols 运行时填充）
+    // fold 输出网格方向：标量折叠（注册宽度档 = 1）的 (L,1) 与 (1,L) 声明等价
+    //   （同一段字节；唯一真源 = expr_spec.hpp 的 fold_out_grid_shaped，CPU
+    //   eval_fold_impl 同源）。独立行数因此**不等于**声明行数：PC rows 槽与
+    //   staged/v2 的 dispatch 都必须用下面这个值，否则 (1,L) 声明会只算 1 行。
+    std::size_t fold_rows = rows;
+    std::size_t fold_out_cols = cols;
+    if (is_fold)
+    {
+        const std::optional<nn::FoldOutGrid> fg =
+            nn::fold_out_grid_shaped(fmeta.out == 1, rows, cols);
+        if (!fg)
+            EX_FAIL("run_fused_gpu: fold output grid must be (fold_rows,1) or (1,fold_rows)");
+        fold_rows = fg->rows;
+        fold_out_cols = fg->row_vector ? 1 : cols;
+    }
     // matmul+归约：raxis >= 0 时 mm_k 填入 PC 第 5 槽（见下方填充）
 
     // count 以 uint32 传入 shader（gl_GlobalInvocationID / push constant），
@@ -699,8 +714,8 @@ run_fused_gpu(const std::string& shader_name,
         //   （形状无关——veclen 不进 key，PC 运行时填充；v1 生成器
         //   不读此槽、填 1 无害）+ fold_k + [mm_k, mm_batch]（7 槽形态）。
         //   与生成器 PC 声明逐字段一致（4.10：创建侧 range 必须同改）
-        const std::uint32_t rows32 = static_cast<std::uint32_t>(rows);
-        const std::uint32_t vo = static_cast<std::uint32_t>(cols);
+        const std::uint32_t rows32 = static_cast<std::uint32_t>(fold_rows);
+        const std::uint32_t vo = static_cast<std::uint32_t>(fold_out_cols);
         std::memcpy(pc.data() + 2 * sizeof(std::uint32_t), &rows32, sizeof(std::uint32_t));
         std::memcpy(pc.data() + 3 * sizeof(std::uint32_t), &vo, sizeof(std::uint32_t));
         std::memcpy(pc.data() + 4 * sizeof(std::uint32_t), &*fold_k, sizeof(std::uint32_t));
@@ -770,9 +785,9 @@ run_fused_gpu(const std::string& shader_name,
         //     （按 ceil(count/256)=ceil(rows×out/256) 派会丢行！）
         const std::uint32_t wg_count =
             (is_fold && fmeta.per_thread_row == 2)
-                ? (static_cast<std::uint32_t>(rows) + 31u) / 32u
+                ? (static_cast<std::uint32_t>(fold_rows) + 31u) / 32u
             : (is_fold && !fmeta.per_thread_row)
-                ? (static_cast<std::uint32_t>(rows) + nn::EXPR_FOLD_ROWS_PER_WG - 1u) /
+                ? (static_cast<std::uint32_t>(fold_rows) + nn::EXPR_FOLD_ROWS_PER_WG - 1u) /
                       nn::EXPR_FOLD_ROWS_PER_WG
             : (raxis == 0) ? static_cast<std::uint32_t>(rows)
             : (raxis == 1) ? (static_cast<std::uint32_t>(cols) + 31u) / 32u

@@ -15,7 +15,10 @@
 //  表达式文本（表达式文本只出现在 Layer），定义在 compute_layer_attention.hpp，
 //  本头不包含任何注意力专属语义。
 //
-//  共同形状契约：输入 (rows, K)，输出 (rows, 1)；fold.k = K（形状参数）。
+//  共同形状契约：输入 (rows, K)，fold.k = K（形状参数）；输出声明为标量折叠的
+//  两个等价方向之一——(rows, 1) 或 (1, rows)，同一段字节、同一求和序，方向由
+//  调用方传入的声明网格决定、不进 kernel key（唯一真源 = expr_spec.hpp 的
+//  fold_out_grid_shaped）。
 //  三个样例的语义增量：
 //    1. rowmax  —— 单状态 max 累加（对拍独立逐行标量 max 参考）
 //    2. rowsum  —— 单状态 sum 累加（对拍独立逐行标量 sum 参考）

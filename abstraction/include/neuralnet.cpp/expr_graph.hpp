@@ -488,6 +488,9 @@ namespace fused
         if (a_axis == -2 || b_axis != -1) return false;
         const bool reduce_head = cur.vector_out;   // A 尚未融合，仍输出归约向量
         if (reduce_head && (a_axis < 0 || A.instrs.empty())) return false;
+        // 声明网格必须逐维相同。标量折叠的 (L,1)/(1,L) 是同一段字节，但**方向
+        //   不同 = 声明网格不同**：跨方向拼接（(1,L) fold 头配 (L,1) 尾链）在此
+        //   被拒 → 降为两个 kernel 各自派发，数值仍正确（只是少一次融合）。
         if (cur.rows != B.rows || cur.cols != B.cols) return false;
 
         // 2) tail 无其他消费者；B 引用 tail 的视图必须可寄存器替换：

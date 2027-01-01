@@ -558,7 +558,8 @@ private:
     // 9 次查找且必须手工保持 key 同步；漏写一张表 = 静默读默认值。
     struct FoldMeta
     {
-        // 输出列数（vec_state_len 或 1）；0 = 非 fold 形态
+        // 注册宽度档（vec_state_len 或 1）；0 = 非 fold 形态。运行期输出列数
+        // 由声明网格给——标量折叠声明为 (1,L) 时它不等于本宽度档。
         std::uint32_t out = 0;
         // 1 → v1 标量 fold：每线程一行（wg = ceil(count/256) = ceil(rows/256)）
         // 2 → v1 staged（P3-lite）：每 WG 32 行、tid<32 计算（wg = ceil(rows/32)）

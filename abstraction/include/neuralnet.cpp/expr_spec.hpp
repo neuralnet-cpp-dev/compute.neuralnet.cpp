@@ -333,7 +333,8 @@ struct VecAccSpec
 //     键域后执行 vecacc（若在）：行向量态按上式块更新（rescale + 双线性累加）
 //   **向量域**（输出列 ∈ [0, out_cols)，out_cols = vec_state_len 或 1）：
 //     finalize 指令序列逐 (row, d) 求值：可读行标量态、行向量态（VecState
-//     操作数按当前 d 读）→ 末指令 dst = 输出元素；输出网格 (rows, out_cols)。
+//     操作数按当前 d 读）→ 末指令 dst = 输出元素；输出网格 (fold_rows, out_cols)，
+//     标量折叠另有等价的 (1, fold_rows) 方向（见 fold_out_grid）。
 // fold v1 兼容形态：vec_state_len=0（无 vecacc/matmul/VecState）时即退化为
 //   单列标量 fold，双域字段不参与求值。
 // key：结构字段全进（inits/两段指令/matmul 转置与槽位/vecacc/tri_skip）；
@@ -367,6 +368,40 @@ struct FoldSpec
 
     friend bool operator==(const FoldSpec&, const FoldSpec&) = default;
 };
+
+// ── fold 输出网格的方向（标量折叠的两种等价声明）────────────────────────
+// 标量折叠（out_cols = 1）的每行状态宽度是 1，(L,1) 与 (1,L) 因此是同一段
+// 字节、同一求和序，只差**声明方向**：按行广播消费要 (L,1)，按列广播消费要
+// (1,L)。方向由调用方声明的输出网格决定、不进 kernel key（与 mm_trans 同口径
+// —— 布局是运行期事实，不是结构身份），所以同一结构两个方向共用一个 shader。
+// 向量折叠（out_cols > 1）没有方向自由度：状态必须逐行连续，只能是 (L, vec)。
+struct FoldOutGrid
+{
+    std::size_t rows = 0;     // 独立归约条数（dispatch 与行循环的权威行数）
+    bool row_vector = false;  // true = 输出声明为 (1, fold_rows)
+};
+
+// 由声明的输出网格推导独立行数；不是任一合法形态则返回 nullopt（调用方 fail-fast）。
+[[nodiscard]] inline std::optional<FoldOutGrid> fold_out_grid_shaped(bool scalar_out,
+                                                                   std::size_t rows, std::size_t cols)
+{
+    if (!scalar_out) return FoldOutGrid{rows, false};  // 向量折叠：方向唯一，宽度由调用方核对
+    if (cols == 1) return FoldOutGrid{rows, false};
+    if (rows == 1) return FoldOutGrid{cols, true};
+    return std::nullopt;
+}
+
+// spec 版：标量输出走纯形状入口；向量折叠的方向唯一，但**列宽仍须等于状态宽度**
+// （vec_state_len 不在 key 里，宽度是运行期参数 —— 这条校验是它唯一的守卫）。
+// GPU host 侧没有 spec（注册表只记宽度档），走的正是纯形状入口。
+[[nodiscard]] inline std::optional<FoldOutGrid> fold_out_grid(const FoldSpec& f, std::size_t rows,
+                                                             std::size_t cols)
+{
+    const std::size_t out_cols = (f.vec_state_len > 0) ? f.vec_state_len : 1;
+    if (out_cols > 1)
+        return (cols == out_cols) ? std::optional<FoldOutGrid>{FoldOutGrid{rows, false}} : std::nullopt;
+    return fold_out_grid_shaped(true, rows, cols);
+}
 
 // ── fold body 寄存器类别流分析（校验 / CPU 执行 / GLSL 生成共用）──────────
 // 类别：**行标量**（每行一值：状态、块归约 dst、纯标量源派生）vs **元素**
@@ -646,7 +681,9 @@ struct FusedKernelMeta
     std::uint32_t view_param_count = 0;  // vp push constant 槽数
     std::uint32_t rparam_count = 0;      // rp push constant 槽数
     std::uint32_t vec_width = 1;         // 每线程元素数（1=标量, 4=vec4）
-    std::uint32_t fold_out = 0;          // fold 输出列数（0=非 fold）
+    // 注册宽度档（vec_state_len 或 1；0=非 fold）。运行期输出列数由声明网格给，
+    // 标量折叠声明为 (1,L) 时不等于本档。
+    std::uint32_t fold_out = 0;
     std::uint32_t fold_per_thread_row = 0; // 0 → v2 双域；1 → v1 每线程一行；2 → v1 staged（每 WG 32 行，见 expr_glsl_gen fold_v1_staged）
     std::uint32_t pc_base_fixed = 2;     // 固定头 uint 槽数（不含 prec/vp/常量池）
 };
