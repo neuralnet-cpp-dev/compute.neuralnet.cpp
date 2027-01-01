@@ -2353,6 +2353,7 @@ public:
             backend_->has(PipelineId::trit_pack) && backend_->has(PipelineId::matmul_q);
         i.int8_dot = backend_->device().has_int8_dot();
         i.int8_dot_accelerated = backend_->device().int8_dot_accelerated();
+        i.coop_matrix_extension = backend_->device().coop_matrix_extension();
         return i;
     }
 

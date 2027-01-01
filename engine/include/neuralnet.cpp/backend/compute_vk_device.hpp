@@ -93,6 +93,9 @@ private:
     // 只有前者为真才允许创建 int8 点积 shader 变体；后者用于诊断/选址（软件
     // 展开的 int8 点积在带宽上仍占优、算力上不占优）。
     bool has_int8_dot_ = false;
+    // Cooperative Matrix 扩展枚举（E01 披露用）：只记录"扩展字符串存在"，
+    // 不启用、不改任何 dispatch，也不代表具体 M/N/K/类型组合可用。
+    bool coop_matrix_extension_ = false;
     bool int8_dot_accelerated_ = false;
     // ── buffer device address（P3 跨链批量派发的 `#b` 变体前提）───────────
     // Vulkan 1.2 核心特性（VK_KHR_buffer_device_address）：查询 + 启用
@@ -381,6 +384,27 @@ public:
             int8_dot_accelerated_ =
                 (props.integerDotProduct4x8BitPackedSignedAccelerated == VK_TRUE);
         }
+        // ── Cooperative Matrix（E01）：只枚举扩展字符串 ─────────────────────
+        // 卡里要求"运行时枚举扩展、对应 feature、支持的类型/形状"。本库尚无
+        // cooperative 候选，因此只做第一半（扩展枚举）并把它作为披露位；
+        // feature/组合查询需要真的接设备函数，等有候选实现时再一起做。
+        // 扩展存在 ≠ 组合可用，也 ≠ 有收益。
+        {
+            std::uint32_t ext_count = 0;
+            if (vkEnumerateDeviceExtensionProperties(physical_device_, nullptr, &ext_count,
+                                                     nullptr) == VK_SUCCESS &&
+                ext_count > 0)
+            {
+                std::vector<VkExtensionProperties> ext(ext_count);
+                if (vkEnumerateDeviceExtensionProperties(physical_device_, nullptr, &ext_count,
+                                                         ext.data()) == VK_SUCCESS)
+                {
+                    for (const auto& e : ext)
+                        if (std::strcmp(e.extensionName, "VK_KHR_cooperative_matrix") == 0)
+                            coop_matrix_extension_ = true;
+                }
+            }
+        }
         if (!get_env("NN_VULKAN_NO_INT8_DOT").empty()) has_int8_dot_ = false;
         if (!has_int8_dot_) int8dot.shaderIntegerDotProduct = VK_FALSE;
         // 查询阶段把整个结构体清零后可能置 VK_TRUE；非启用分支必须显式关掉，
@@ -452,6 +476,9 @@ public:
     [[nodiscard]] bool has_shader_float16() const noexcept { return has_shader_float16_; }
     // int8 点积（P3/W2A8）：特性已启用（shader 可用 dotPacked4x8EXT）
     [[nodiscard]] bool has_int8_dot() const noexcept { return has_int8_dot_; }
+
+    // E01 披露位：扩展字符串是否枚举到（不代表组合可用，也没有候选实现）。
+    [[nodiscard]] bool coop_matrix_extension() const noexcept { return coop_matrix_extension_; }
     // 硬件 DP4A 加速（false = 驱动软件展开：带宽有收益、算力无收益）
     [[nodiscard]] bool int8_dot_accelerated() const noexcept { return int8_dot_accelerated_; }
     // buffer device address 是否已启用：P3 批量派发（`key#b`）前提。未启用

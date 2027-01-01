@@ -204,6 +204,9 @@ struct EngineInfo
     bool ternary_gemm = false;      // 三值打包 GEMM（trit_pack / matmul_q）
     bool int8_dot = false;          // 设备侧 4×int8 打包点积（DP4A 语义）
     bool int8_dot_accelerated = false;  // 上者是硬件指令（非驱动软件展开）
+    // E01 披露位：设备枚举到 VK_KHR_cooperative_matrix 扩展。**不代表**具体
+    // M/N/K/类型组合可用，也不代表本库有 cooperative 候选（当前没有）。
+    bool coop_matrix_extension = false;
 
     // 稳定、可机读的一行式摘要（字段顺序固定；供日志/审计正则匹配）
     [[nodiscard]] std::string text() const
@@ -221,6 +224,7 @@ struct EngineInfo
         bit("ternary_gemm", ternary_gemm);
         bit("int8_dot", int8_dot);
         bit("int8_dot_accelerated", int8_dot_accelerated);
+        bit("coop_matrix_extension", coop_matrix_extension);
         return s;
     }
 };
