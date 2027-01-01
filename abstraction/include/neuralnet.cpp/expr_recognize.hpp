@@ -37,8 +37,12 @@ enum class ReduceAxis : std::uint8_t
 struct StableLseMatch
 {
     ReduceAxis axis = ReduceAxis::Rows;
-    // 被合并的 spec 条数（固定 3；留字段是为了将来允许"缺省 finalize"的变体时可比）。
+    // 被合并的 spec 条数（固定 3）。
     std::size_t merged_specs = 3;
+    // 收尾形态：true = `m + log(s)`（完整 lse）；false = 只有 `log(s)`（分母形态，
+    // 最大值由别的消费者单独持有——交叉熵就是这一种：它还要用 `x − m` 算 shifted）。
+    // 两种形态都从同一条"同轴 max → 移位指数求和"链得出，差别只在最后一步。
+    bool adds_max_bias = true;
 };
 
 namespace detail
@@ -102,12 +106,23 @@ namespace detail
     const auto sum_op = detail::has_op(shift_spec, ExprOp::RowSum) ? ExprOp::RowSum : ExprOp::ColSum;
     if (!detail::is_sum_of(sum_op, axis)) return std::nullopt;
 
-    // [2] 收尾：log 后相加（lse = m + log s），两个输入。
-    if (final_spec.views.size() != 2 || final_spec.instrs.size() != 2) return std::nullopt;
-    if (static_cast<ExprOp>(final_spec.instrs[0].op) != ExprOp::Log) return std::nullopt;
-    if (static_cast<ExprOp>(final_spec.instrs[1].op) != ExprOp::Add) return std::nullopt;
+    // [2] 收尾两种合法形态：
+    //   · `m + log(s)`（两个输入，Log 后 Add）——完整 lse；
+    //   · `log(s)`（一个输入，单条 Log）——分母形态（交叉熵：最大值另有消费者）。
+    bool adds_max_bias = false;
+    if (final_spec.views.size() == 2 && final_spec.instrs.size() == 2)
+    {
+        if (static_cast<ExprOp>(final_spec.instrs[0].op) != ExprOp::Log) return std::nullopt;
+        if (static_cast<ExprOp>(final_spec.instrs[1].op) != ExprOp::Add) return std::nullopt;
+        adds_max_bias = true;
+    }
+    else if (final_spec.views.size() == 1 && final_spec.instrs.size() == 1)
+    {
+        if (static_cast<ExprOp>(final_spec.instrs[0].op) != ExprOp::Log) return std::nullopt;
+    }
+    else return std::nullopt;
 
-    return StableLseMatch{.axis = axis, .merged_specs = 3};
+    return StableLseMatch{.axis = axis, .merged_specs = 3, .adds_max_bias = adds_max_bias};
 }
 
 // ── 降低到单趟折叠 ────────────────────────────────────────────────────────
@@ -120,6 +135,15 @@ namespace detail
 {
     const auto match = match_stable_lse(chain);
     if (!match || k == 0) return std::nullopt;
+    // 分母形态只降低到 l = Σexp(x−m)（`make_fold_softmax_denom`），log 由调用方按
+    // 逐元素尾链补上——这样上层的 `m` 与 `x − m` 消费者都不用改。
+    if (!match->adds_max_bias)
+    {
+        // 分母形态：body/finalize 与视图无关（只引用 input(0)），列方向只换寻址视图。
+        ExprSpec denom = make_fold_softmax_denom(k);
+        if (match->axis == ReduceAxis::Cols) denom.views = {trans(col_stride)};
+        return denom;
+    }
     if (match->axis == ReduceAxis::Rows) return make_fold_logsumexp(k, linear());
     return make_fold_logsumexp(k, trans(col_stride));
 }
