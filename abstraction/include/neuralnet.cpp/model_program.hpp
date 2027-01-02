@@ -1511,6 +1511,14 @@ public:
         return out;
     }
 
+    // 反向段的第二个开放形态：识别器给出的整段。只认整段——取子区间会把段内
+    // 部分和抬成调用方绑定表里根本没有的值，而那一点用四个节点的结构证不出来。
+    [[nodiscard]] bool is_proven_backward_region(std::size_t first, std::size_t end) const
+    {
+        const auto backward = position_tail_backward_split();
+        return backward.proven && first == backward.start && end == backward.end_node;
+    }
+
     // ── D02-⑦ / 期③ 步 A：派生区域（任意节点区间 + 可选列窗口）─────────────
     // 把 [first_node, end_node) 抽成一个 primitive region（bindings → results，
     // 单命令窗口）。window 存在时把它限制到列区间 [offset, offset+extent)：
@@ -1568,12 +1576,18 @@ public:
                 EX_FAIL("model program: column window [" + std::to_string(offset) + ", " +
                         std::to_string(offset + extent) + ") exceeds the position axis " +
                         std::to_string(axis));
-            if (end_node != split_)
-                EX_FAIL("model program: column window 只对以前向分界结尾的区域开放（终点 " +
-                        std::to_string(end_node) + " != " + std::to_string(split_) + "）");
-            if (first_node >= split_)
-                EX_FAIL("model program: tail start " + std::to_string(first_node) +
-                        " is outside the forward region（长度 " + std::to_string(split_) + "）");
+            if (!is_proven_backward_region(first_node, end_node))
+            {
+                if (end_node != split_)
+                    EX_FAIL("model program: column window 只对以前向分界或已证反向段结尾"
+                            "的区域开放（终点 " +
+                            std::to_string(end_node) + " 既不是 " + std::to_string(split_) +
+                            " 也不构成反向段）");
+                if (first_node >= split_)
+                    EX_FAIL("model program: tail start " + std::to_string(first_node) +
+                            " is outside the forward region（长度 " + std::to_string(split_) +
+                            "）");
+            }
         }
         else if (!narrow_slots.empty())
             EX_FAIL("model program: 窄绑定需要一个列窗口（没有窗口就没有块宽）");
@@ -1608,6 +1622,7 @@ public:
         }
         if (window)
         {
+            const bool backward_region = is_proven_backward_region(first_node, end_node);
             // 禁区：识别器同样排除，这里各自点名（同一份结论两处可读，报错点更近）。
             for (std::size_t i = first_node; i < end_node; ++i)
             {
@@ -1638,6 +1653,17 @@ public:
             {
                 const Node& node = nodes_[i];
                 if (node.cols != axis) continue;
+                if (backward_region)
+                {
+                    // 反向区里“位置轴收缩”本来就把位置放在行维（累积型矩阵乘的右操作数
+                    // transB=1 读的是 (位置, 特征)），不是障碍：收缩轴的块划分给出的是可加的
+                    // 部分和。这里只逐节点复核判据，收缩型节点直接放行。
+                    const TailVerdictOf verdict = backward_node_verdict(node, axis);
+                    if (verdict.verdict != TailVerdict::Separable)
+                        EX_FAIL("model program: backward region node " + std::to_string(i) +
+                                " is not accumulating: " + verdict.cause);
+                    if (verdict.accumulating != TailVerdictOf::Accumulation::None) continue;
+                }
                 if (node.op == Op::Matmul || node.op == Op::MatmulBias)
                 {
                     const bool trans_b = node.params.size() > 1 && node.params[1] != 0;
@@ -1751,6 +1777,11 @@ public:
             const Role role =
                 buffers_[slot].role == Role::Temporary ? Role::Input : buffers_[slot].role;
             const bool block_narrow = narrow[slot];
+            if (in_place_written[slot] && buffers_[slot].role == Role::Gradient && !identity &&
+                shape.cols == axis)
+                EX_FAIL("model program: gradient slot " + std::to_string(slot) +
+                        " carries the position axis in its storage columns（列窗口会把"
+                        "累加器切成块，而块之间的部分和必须落在同一份全宽梯度里）");
             const Slot bind = block_narrow ? add_value(shape.rows, extent, role)
                                            : add_value(shape.rows, shape.cols, role);
             sources.push_back(slot);
@@ -1784,9 +1815,11 @@ public:
                 push_node(std::move(restore));
                 current = narrow_slot;
             }
-            if (in_place_written[slot])
+            if (in_place_written[slot] && buffers_[slot].role != Role::Gradient)
             {
-                // 就地改写的是区域外的值：先克隆，别动调用方的张量。
+                // 就地改写的是区域外的值：先克隆，别动调用方的张量。梯度槽是唯一的例外
+                // —— 它的就地写就是“累加进调用方的梯度”，克隆把累加吞进副本，逐块执行之后
+                // 梯度只剩最后一块的贡献。
                 const auto block = out.buffers_[current].shape;
                 const Slot copy = add_value(block.rows, block.cols, Role::Temporary);
                 Node clone(Op::Clone);
@@ -1827,7 +1860,9 @@ public:
                 node.output = add_value(shape.rows, narrowed, buffers_[source.output].role);
                 map[source.output] = node.output;
             }
-            node.cols = narrowed;
+            // 表达式网格（node.cols）与输出存储列数可以不同：归约节点的网格是
+            // **输入**的列数，输出是 (rows,1)。网格带位置轴就按同一个窗口收窄，否则原样保留。
+            if (node.cols == axis) node.cols = extent;
             if (node.op == Op::Literal && narrowed != shape.cols)
             {
                 if (node.literal.size() != shape.rows * shape.cols)
@@ -1839,6 +1874,22 @@ public:
                     for (std::size_t c = 0; c < narrowed; ++c)
                         narrow_column.push_back(node.literal[r * shape.cols + offset + c]);
                 node.literal = std::move(narrow_column);
+            }
+            if (node.spec.matmul && node.spec.matmul->k != 0 && !identity)
+            {
+                // 收缩轴落在位置轴上时，块划分把 K 切成段宽。k 是形状参数（不进键），
+                // 必须跟着窗口走，否则解释器会拿全宽的 K 去校验块宽的操作数。
+                const auto& mm = *node.spec.matmul;
+                if (mm.a_input >= source.reads.size() || mm.b_input >= source.reads.size())
+                    EX_FAIL("model program: 融合段的操作数不在节点输入里（节点 " +
+                            std::to_string(i) + "）");
+                const auto& a_shape = buffers_[source.reads[mm.a_input]].shape;
+                const auto& b_shape = buffers_[source.reads[mm.b_input]].shape;
+                // K 在 A 存储里的位置：transA=0 在列（K 在行）；B 反过来。
+                const std::size_t a_k = mm.transA != 0 ? a_shape.rows : a_shape.cols;
+                const std::size_t b_k = mm.transB != 0 ? b_shape.cols : b_shape.rows;
+                if (a_k == axis || b_k == axis)
+                    node.spec.matmul->k = static_cast<std::uint32_t>(extent);
             }
             push_node(std::move(node));
         }
@@ -1902,6 +1953,17 @@ class ModelFrame
         if (!plan_->buffers_[slot].shape.accepts(t) || t.device() != engine_.device()) return false;
         const auto local = engine_.import(t, Precision::F32);
         return local && local->same_storage(t);
+    }
+
+    // 失败时先点名节点下标 / 算子 / 输出形状：区域派生之后节点编号与整段
+    // 计划不再一一对应，只报引擎原始错误就定不了位。
+    [[nodiscard]] std::string node_failure(std::size_t i) const
+    {
+        const auto& node = plan_->nodes_[i];
+        const auto& shape = plan_->buffers_[node.output].shape;
+        return "model program: node " + std::to_string(i) + " (" +
+               std::string(ModelProgram::tail_op_name(node.op)) + " " + std::to_string(shape.rows) +
+               "x" + std::to_string(shape.cols) + ") failed: ";
     }
 
     exstl::Result<void> write_expression(const Node& node, std::span<const Tensor> args, Tensor& dst)
@@ -2035,7 +2097,8 @@ class ModelFrame
             {
                 if (node.op != Op::Into && output.reuse_from)
                     dst = std::move(values_[*output.reuse_from]);
-                EX_TRY_CHECK(write_expression(node, args, dst));
+                auto wrote = write_expression(node, args, dst);
+                if (!wrote) EX_FAIL(node_failure(i) + wrote.error().message);
             }
             else if (node.op == Op::Scatter)
             {
@@ -2052,10 +2115,11 @@ class ModelFrame
             }
             else
             {
-                EX_TRY(result, evaluate(node, args));
-                if (!plan_->buffers_[node.output].shape.accepts(*result))
+                auto made = evaluate(node, args);
+                if (!made) EX_FAIL(node_failure(i) + made.error().message);
+                if (!plan_->buffers_[node.output].shape.accepts(*made))
                     EX_FAIL("model program: unexpected result shape at node " + std::to_string(i));
-                dst = std::move(*result);
+                dst = std::move(*made);
             }
             for (auto slot : node.reads)
             {
