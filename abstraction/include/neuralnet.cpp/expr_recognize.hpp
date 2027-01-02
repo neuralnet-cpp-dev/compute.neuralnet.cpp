@@ -13,12 +13,15 @@
 //
 // 注意两件事：
 //   · K（归约长度）是运行期量、不进结构 key，所以识别入口要求调用方传入 K；
-//   · 本头**不接入**默认执行路径：默认路径仍是普通两遍表达式，识别结果目前只供
-//     验收与后续融合 pass 使用（D03 的接线属于单独一步）。
+//   · 降低由 `rewrite_lse_chains`（本头尾部）在**录制图的融合之前**执行：图里有
+//     完整的链才谈得上替换，单条表达式无法自证它是链的一部分。
 #include <cstdint>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 #include <span>
+
+#include <exstl/assert.hpp>
 
 #include "expr_fold.hpp"
 #include "expr_graph.hpp"
@@ -99,7 +102,6 @@ namespace detail
     if (shift_spec.views.size() != 2) return std::nullopt;
     if (detail::count_op(shift_spec, ExprOp::Exp) != 1) return std::nullopt;
     if (!detail::has_op(shift_spec, ExprOp::Sub)) return std::nullopt;
-    if (false) return std::nullopt;
     const std::size_t sums = detail::count_op(shift_spec, ExprOp::RowSum) +
                              detail::count_op(shift_spec, ExprOp::ColSum);
     if (sums != 1) return std::nullopt;
@@ -168,28 +170,40 @@ find_lse_chains(const std::vector<ExprGraphNode>& nodes)
     for (std::size_t lse = 0; lse < nodes.size(); ++lse)
     {
         const ExprGraphNode& final_node = nodes[lse];
-        if (final_node.dep_of_input.size() != 2) continue;
-        if (final_node.spec.views.size() != 2) continue;
-        const int max_idx = final_node.dep_of_input[0];
-        const int sum_idx = final_node.dep_of_input[1];
-        if (max_idx < 0 || sum_idx < 0) continue;
-        if (static_cast<std::size_t>(max_idx) >= nodes.size() ||
-            static_cast<std::size_t>(sum_idx) >= nodes.size())
-            continue;
+        // 收尾两种合法形态都要定位到：完整 lse（`m + log(s)`，两个输入）与分母
+        // 形态（`log(s)`，一个输入，max 只被 sum 读）。只认前者会让分母形态的链
+        // 永远拿不到重写机会——稀疏 CE 用的正是后者。
+        int max_idx = -1;
+        int sum_idx = -1;
+        if (final_node.dep_of_input.size() == 2 && final_node.spec.views.size() == 2)
+        {
+            max_idx = final_node.dep_of_input[0];
+            sum_idx = final_node.dep_of_input[1];
+        }
+        else if (final_node.dep_of_input.size() == 1 && final_node.spec.views.size() == 1)
+        {
+            sum_idx = final_node.dep_of_input[0];
+        }
+        else continue;
+        if (sum_idx < 0 || static_cast<std::size_t>(sum_idx) >= nodes.size()) continue;
         const ExprGraphNode& sum_node = nodes[static_cast<std::size_t>(sum_idx)];
         if (sum_node.dep_of_input.size() != 2) continue;
-        if (sum_node.dep_of_input[1] != max_idx) continue;
+        if (max_idx < 0) max_idx = sum_node.dep_of_input[1]; // 分母形态：max 从 sum 的第二入边取
+        else if (sum_node.dep_of_input[1] != max_idx) continue;
+        if (max_idx < 0 || static_cast<std::size_t>(max_idx) >= nodes.size()) continue;
         const ExprGraphNode& max_node = nodes[static_cast<std::size_t>(max_idx)];
         const ExprSpec chain[3] = {max_node.spec, sum_node.spec, final_node.spec};
         const auto match = match_stable_lse(chain);
         if (!match) continue;
         // K 从链首的输入张量取：归约长度是运行期量，spec 里只有视图参数。
+        // 归约长度 = 被归约的那条轴的长度，与 fold 的输入布局恰好相反：
+        //   Rows（row_reduce：每行独立，存储 (rows, K)）→ K = 列数；
+        //   Cols（col_reduce：每列独立，存储 (K, cols)）→ K = 行数。
         std::uint32_t k = 0;
         if (!max_node.input_tensors.empty() && max_node.input_tensors.front().valid())
         {
             const Tensor& src = max_node.input_tensors.front();
-            const std::size_t extent =
-                match->axis == ReduceAxis::Rows ? src.rows() : src.cols();
+            const std::size_t extent = match->axis == ReduceAxis::Rows ? src.cols() : src.rows();
             k = static_cast<std::uint32_t>(extent);
         }
         out.push_back(LseChainNodes{.max_node = static_cast<std::size_t>(max_idx),
@@ -199,6 +213,179 @@ find_lse_chains(const std::vector<ExprGraphNode>& nodes)
                                     .k = k});
     }
     return out;
+}
+
+// ── 图重写：把识别出的链换成单趟折叠节点（D03 接线）───────────────────────
+// 纯图变换：不给任何模型/层/尺寸建表，只看两个**结构**事实是否成立
+//
+//   · 链中间值在链外有没有消费者——有，就说明它的值仍被需要，换掉等于丢值；
+//   · 归约长度能不能从链首的外部输入张量取到——取不到就不降低（K 是运行期量）。
+//
+// 保持原图是**正常结果**而不是失败：每一处跳过都进报告，避免"识别到了但没动静"
+// 这种不可观测状态。
+struct LseRewriteReport
+{
+    std::size_t chains = 0; // 图里识别出的链数
+    std::size_t rewritten = 0; // 实际替换成折叠的链数
+    std::size_t skipped_external_consumer = 0; // 中间值被链外读取
+    std::size_t skipped_unknown_k = 0; // 链首输入不是外部张量（K 不可得）
+    std::size_t skipped_unsupported = 0; // 结构重叠 / 降低器拒绝
+    std::size_t skipped_saved_outputs = 0; // 图要求保留全部中间输出
+    std::size_t nodes_before = 0;
+    std::size_t nodes_after = 0;
+};
+
+namespace detail
+{
+struct LseRewritePlan
+{
+    std::size_t max_node = 0;
+    std::size_t sum_node = 0;
+    std::size_t anchor = 0; // 保留原下标、原 tag 的节点（承载折叠后的值）
+    bool drop_sum = false;
+    ExprSpec spec; // 折叠 spec
+};
+} // namespace detail
+
+// 图的节点表、tag 表与占位输出按新下标整体重建：调用方持有的占位 Tensor 靠
+// tag 找节点，所以 anchor 必须继承原 tag，下游节点的依赖边也要同步重编号。
+[[nodiscard]] inline LseRewriteReport rewrite_lse_chains(ExprGraph& g)
+{
+    LseRewriteReport rep;
+    rep.nodes_before = g.nodes.size();
+    rep.nodes_after = rep.nodes_before;
+    if (g.nodes.empty()) return rep;
+
+    const std::vector<LseChainNodes> chains = find_lse_chains(g.nodes);
+    rep.chains = chains.size();
+    if (chains.empty()) return rep;
+
+    // 保存中间输出的图（saved_forward）：链内的 m / s 可能被反向读取。
+    if (g.saves_outputs())
+    {
+        rep.skipped_saved_outputs = chains.size();
+        return rep;
+    }
+
+    // 消费者计数（链内边也计）：只有链自己读的中间值才能被折叠吃掉。
+    std::vector<std::size_t> consumers(g.nodes.size(), 0);
+    for (const ExprGraphNode& n : g.nodes)
+        for (const int d : n.dep_of_input)
+            if (d >= 0 && static_cast<std::size_t>(d) < consumers.size())
+                ++consumers[static_cast<std::size_t>(d)];
+
+    std::vector<detail::LseRewritePlan> plans;
+    std::vector<std::uint8_t> used(g.nodes.size(), 0);
+    for (const LseChainNodes& c : chains)
+    {
+        if (c.max_node >= g.nodes.size() || c.sum_node >= g.nodes.size() ||
+            c.lse_node >= g.nodes.size())
+        {
+            ++rep.skipped_unsupported;
+            continue;
+        }
+        const ExprSpec chain[3] = {g.nodes[c.max_node].spec, g.nodes[c.sum_node].spec,
+                                   g.nodes[c.lse_node].spec};
+        const auto match = match_stable_lse(chain);
+        if (!match)
+        {
+            ++rep.skipped_unsupported;
+            continue;
+        }
+        if (used[c.max_node] != 0 || used[c.sum_node] != 0 || used[c.lse_node] != 0)
+        {
+            ++rep.skipped_unsupported;
+            continue;
+        }
+        if (c.k == 0)
+        {
+            ++rep.skipped_unknown_k;
+            continue;
+        }
+        // 链首的 m 只允许被链读：完整 lse 形态是 sum + final 两条边，分母形态
+        // 只有 sum 一条；多一条即外部消费者。
+        const std::size_t need_max = match->adds_max_bias ? 2u : 1u;
+        if (consumers[c.max_node] != need_max || consumers[c.sum_node] != 1u)
+        {
+            ++rep.skipped_external_consumer;
+            continue;
+        }
+        const Tensor& src = g.nodes[c.max_node].input_tensors.front();
+        const std::uint32_t stride =
+            match->axis == ReduceAxis::Cols ? static_cast<std::uint32_t>(src.cols()) : 1u;
+        auto lowered = lower_stable_lse(chain, c.k, stride);
+        if (!lowered)
+        {
+            ++rep.skipped_unsupported;
+            continue;
+        }
+        detail::LseRewritePlan plan;
+        plan.max_node = c.max_node;
+        plan.sum_node = c.sum_node;
+        // 完整 lse 形态：折叠直接给出 final 的值 ⇒ 保留 final 的下标与 tag；
+        // 分母形态：折叠给出的是 s 的值 ⇒ 保留 sum 的下标与 tag，log 尾链照旧。
+        plan.anchor = match->adds_max_bias ? c.lse_node : c.sum_node;
+        plan.drop_sum = match->adds_max_bias;
+        plan.spec = std::move(*lowered);
+        used[c.max_node] = used[c.sum_node] = used[c.lse_node] = 1;
+        plans.push_back(std::move(plan));
+    }
+    if (plans.empty()) return rep;
+
+    std::vector<std::uint8_t> drop(g.nodes.size(), 0);
+    std::vector<const detail::LseRewritePlan*> anchor_of(g.nodes.size(), nullptr);
+    for (const auto& p : plans)
+    {
+        drop[p.max_node] = 1;
+        if (p.drop_sum) drop[p.sum_node] = 1;
+        anchor_of[p.anchor] = &p;
+    }
+
+    std::vector<ExprGraphNode> rebuilt;
+    rebuilt.reserve(g.nodes.size());
+    std::vector<int> old_to_new(g.nodes.size(), -1);
+    std::vector<std::uint64_t> tags;
+    tags.reserve(g.nodes.size());
+    std::unordered_map<int, Tensor> outputs;
+    for (std::size_t i = 0; i < g.nodes.size(); ++i)
+    {
+        if (drop[i] != 0) continue;
+        ExprGraphNode nd = g.nodes[i];
+        if (const detail::LseRewritePlan* p = anchor_of[i]; p != nullptr)
+        {
+            // 折叠只读原张量一次：入边与输入张量都取自链首节点。
+            nd.spec = p->spec;
+            nd.spec_hash = expr_spec_struct_hash(nd.spec);
+            nd.dep_of_input = g.nodes[p->max_node].dep_of_input;
+            nd.input_tensors = g.nodes[p->max_node].input_tensors;
+        }
+        old_to_new[i] = static_cast<int>(rebuilt.size());
+        if (const auto it = g.node_outputs.find(static_cast<int>(i)); it != g.node_outputs.end())
+            outputs.emplace(old_to_new[i], it->second);
+        rebuilt.push_back(std::move(nd));
+        tags.push_back(g.tag_of_node[i]);
+    }
+    // 被删节点只可能被链内引用（已由消费者判据保证）：出现其它引用说明判据被
+    // 绕开，此时产出的图会丢值，显式终止而不是静默继续。
+    for (ExprGraphNode& nd : rebuilt)
+        for (int& d : nd.dep_of_input)
+            if (d >= 0)
+            {
+                const int m = old_to_new[static_cast<std::size_t>(d)];
+                EX_ASSERT_ALWAYS(m >= 0,
+                                 "rewrite_lse_chains: dangling dependency to a dropped node");
+                d = m;
+            }
+
+    g.nodes = std::move(rebuilt);
+    g.tag_of_node = std::move(tags);
+    g.node_by_tag.clear();
+    for (std::size_t i = 0; i < g.tag_of_node.size(); ++i)
+        g.node_by_tag[g.tag_of_node[i]] = static_cast<int>(i);
+    g.node_outputs = std::move(outputs);
+    rep.rewritten = plans.size();
+    rep.nodes_after = g.nodes.size();
+    return rep;
 }
 
 } // namespace nn::expr

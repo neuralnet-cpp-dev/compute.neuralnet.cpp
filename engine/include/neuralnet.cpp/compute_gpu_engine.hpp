@@ -77,6 +77,7 @@ inline void ensure_nnk_cache_dir_(const std::string& path)
 
 #include "compute_engine.hpp"
 #include "expr_opt.hpp"
+#include "expr_recognize.hpp"  // 归约链识别与图重写（D03：lse 链 → 单趟折叠）
 #include "expr_dsl.hpp"    // matmul_with_bias 经 DSL 融合（单一事实源）
 #include "expr_glsl_gen.hpp"  // fused_kernel_meta_of（JIT 懒建 pipeline 的元数据）
 #include "ternary_pack.hpp"  // 三值打包布局（trit_pack / matmul_q，P2/F3）
@@ -2814,6 +2815,11 @@ private:
     // D3：node_outputs 随图（thread_local 堆分配）隔离，不用引擎成员。
     [[nodiscard]] exstl::Result<void> execute_fused_graph(ExprGraph& g)
     {
+        // D03：先按结构把"稳定 logsumexp 链"换成单趟折叠节点。这必须在取计划
+        // 键之前完成——键由节点表算出，改写后图与键一致，缓存才不会命中旧计划。
+        // 重写是纯图变换：未识别的链、有外部消费者的中间值、K 不可得一律保持
+        // 原图（CPU 侧根本没有图，模板求值路径不受影响）。
+        (void)nn::expr::rewrite_lse_chains(g);
         // P2-12 图级缓存跨 step 复用：训练每 step 图结构重复，命中缓存则跳过
         // 融合分析 + 拼接 canonicalize + validate（缓存只复用结构决策，运行时
         // 按 plan 绑定 node_outputs 与外部张量；不改数值、不破确定性）。
