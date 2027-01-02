@@ -180,6 +180,8 @@ private:
     std::vector<Slot> bindings_;
     std::vector<Slot> saved_;
     std::vector<Slot> results_;
+    // 派生区域（restrict_position_columns）的 bindings 对应的原始槽号（升序）。
+    std::vector<Slot> column_sources_;
     std::size_t scalar_count_ = 0;
     bool kernel_ = false;
     std::size_t split_ = 0;
@@ -427,6 +429,9 @@ public:
     }
     std::size_t backward_count() const { return nodes_.size() - split_; }
     std::span<const Slot> saved_slots() const { return saved_; }
+    // 位置列窗口区域（restrict_position_columns）的 bindings 与之一一对应：元素是
+    // **原始计划的槽号**，升序。普通计划为空 ⇒ 空 span 即"这不是派生区域"。
+    std::span<const std::size_t> column_sources() const { return column_sources_; }
     std::size_t scatter_count() const { return std::ranges::count(nodes_, Op::Scatter, &Node::op); }
 
     // ── D02-④/⑤：位置分块的预算推导（多缓冲 + 对齐；仍是纯推导）──────────────
@@ -729,15 +734,19 @@ private:
     //   RowBroadcast 读 b[r]                        → 每列读同一行参数（可分离）
     //   ColBroadcast 读 b[c]                        → 读本列的值（可分离）
     //   BatchMod     读 data[batch % param]         → 只按批次取值，与列号无关（可分离）
-    //   BatchCol     读 data[batch*param + col]     → param == 输出列数时列号被原样保留
-    //                                                （可分离），否则按批偏移指向别的列（拒绝）
+    //   BatchCol     读 data[batch*param + col]     → 列号本身原样透传（整块上是逐列独立的），
+    //                                                但读取位置由 batch*param 决定：按列窗口收窄
+    //                                                后 param 仍是整宽 ⇒ 列映射被打乱。因此它在
+    //                                                整块意义下可分离、在**列窗口**意义下不可
+    //                                                分离 ⇒ 取更保守的一档：尾段起点必须在它之后
+    //                                                （Coupling），而不是让"可证明"跨过它
     //   RowReduce[Sum|Max]  dst[r] = Σ_c            → 每个输出元素要读整行（跨列 ⇒ 拒绝）
     //   RowGather    data[labels[col]*cols + col]   → 列号本身是逐列量，但标签流是另一路
     //                                                输入、其列域无法从视图证明 ⇒ 拒绝（不猜）
     //   Transpose    data[col*param + row]          → 位置轴从列搬到存储行：列分块要在
     //                                                存储行上切（视图本身不携带该事实）⇒ 拒绝
     // 白名单之外（含未来新增视图）= 默认拒绝：不认识就不许进按列分块的尾段。
-    [[nodiscard]] static TailVerdictOf tail_view_verdict(const ExprView& view, std::size_t cols)
+    [[nodiscard]] static TailVerdictOf tail_view_verdict(const ExprView& view)
     {
         const auto kind = static_cast<ExprViewKind>(view.kind);
         const std::string name = tail_view_name(kind);
@@ -757,9 +766,9 @@ private:
         case ExprViewKind::BatchMod:
             return {TailVerdict::Separable, {}};
         case ExprViewKind::BatchCol:
-            // param 是"每批列数"：等于输出列数 ⇒ 列号 = batch*cols + col 原样保留。
-            if (view.param == cols) return {TailVerdict::Separable, {}};
-            return {TailVerdict::Reject, "unproven view in the tail: " + name};
+            // 列号原样透传，但读取位置 = batch*param：按列窗口收窄后 param 仍是整宽 ⇒
+            // 列映射被打乱。整块可分离、列窗口不可分离 ⇒ 尾段起点必须在它之后。
+            return {TailVerdict::Coupling, "batch_col"};
         case ExprViewKind::RowReduceSum:
         case ExprViewKind::RowReduceMax:
             return {TailVerdict::Reject, "row-indexed view in the tail: " + name};
@@ -812,7 +821,7 @@ private:
         }
         for (const auto& view : spec.views)
         {
-            const TailVerdictOf verdict = tail_view_verdict(view, node.cols);
+            const TailVerdictOf verdict = tail_view_verdict(view);
             if (verdict.verdict != TailVerdict::Separable) return verdict;
         }
         if (spec.matmul.has_value())
@@ -1199,6 +1208,282 @@ public:
         out.proven = true;
         out.first_node = start;
         out.coupling_before = stopping;
+        return out;
+    }
+
+    // ── D02-⑦：单块计划变换（捕获期展开，docs/internal/42 D02 期②）────────────────
+    // 把已证明可分离的尾段 [first_node, split_) 限制到列区间 [offset, offset+extent)。
+    // 结果是**一个 primitive region**（bindings → results，单命令窗口），不是整步计划：
+    //   · 前缀不在区域里。尾段读到的每个"完整列宽"外部值都在区域内由
+    //     Transpose → Slice → Transpose 派生出窄列块；偏移是计划常量 —— 捕获期展开
+    //     的全部前提就是这个常量性：不需要新原语，也不需要运行期标量；
+    //   · bindings 与 column_sources() 一一对应（原始槽号升序），绑定形状与原始槽
+    //     完全相同（完整列宽，窄块在区域内派生）⇒ 调用方喂的是前缀张量本身；
+    //   · results 按尾段节点序给出区域外可观察的值（logits 与"尾段写后仍被更晚节点
+    //     读"的值），ModelFrame::execute() 按同序返回。
+    // 等价口径：收缩维与算子次序不变，只有分块尺寸变了 ⇒ 逐位不保证，由调用方按
+    // **先声明**的容差判定实数语义等价（铁律 15 / R18）。
+    //
+    // 拒绝（fail-fast；方括号里是稳定 ASCII 片段，测试断言它）：
+    //   · primitive region [primitive region] / 无前后向分界 / 位置轴为 0；
+    //   · 空窗口 [column window is empty] / 越界 [exceeds the position axis] /
+    //     起点不在前向区 [outside the forward region]；
+    //   · 表达式区域跨过尾段边界 [expression region straddles the tail boundary]；
+    //   · 尾段含 fold [fold segment in the tail] / extras 多输出 [multi-output (extras)
+    //     node in the tail] / batch_col 视图 [batch_col view in the tail]；
+    //   · 识别器不认 [position tail is not proven] / 早于可证起点 [before the proven start]；
+    //   · 位置轴落在操作数存储行维 [position axis in a storage row dimension]；
+    //   · 尾段没有区域外可观察输出 [tail has no observable output]。
+    [[nodiscard]] exstl::Result<ModelProgram>
+    restrict_position_columns(std::size_t first_node, std::size_t offset,
+                              std::size_t extent) const
+    {
+        if (kernel_)
+            EX_FAIL("model program: 列窗口需要一个整步计划（primitive region 没有可分离尾段）");
+        if (split_ == 0 || split_ > nodes_.size())
+            EX_FAIL("model program: 计划没有前后向分界（前向区为空或非法）");
+        if (logits_ >= buffers_.size()) EX_FAIL("model program: 计划没有 logits 槽");
+        const std::size_t axis = buffers_[logits_].shape.cols;
+        if (axis == 0) EX_FAIL("model program: 位置轴长度为 0");
+        if (extent == 0) EX_FAIL("model program: column window is empty");
+        if (offset > axis || extent > axis - offset)
+            EX_FAIL("model program: column window [" + std::to_string(offset) + ", " +
+                    std::to_string(offset + extent) + ") exceeds the position axis " +
+                    std::to_string(axis));
+        if (first_node >= split_)
+            EX_FAIL("model program: tail start " + std::to_string(first_node) +
+                    " is outside the forward region（长度 " + std::to_string(split_) + "）");
+        {
+            // 区域从窗口外开始（前缀里没闭合的 begin_*）⇒ 区域内重建不出来；
+            // 窗口里的区域没闭合（终点在 forward 分界之后）⇒ 同理。
+            bool open = false;
+            for (std::size_t i = 0; i < first_node; ++i)
+            {
+                if (nodes_[i].begin_local || nodes_[i].begin_mode != SavedExprMode::Off) open = true;
+                if (nodes_[i].ends_region) open = false;
+            }
+            if (open)
+                EX_FAIL("model program: expression region straddles the tail boundary（节点 " +
+                        std::to_string(first_node) + " 之前有未闭合的区域）");
+            for (std::size_t i = first_node; i < split_; ++i)
+            {
+                if (nodes_[i].begin_local || nodes_[i].begin_mode != SavedExprMode::Off) open = true;
+                if (nodes_[i].ends_region) open = false;
+            }
+            if (open) EX_FAIL("model program: expression region straddles the tail boundary（尾段里"
+                              "有未闭合的区域）");
+        }
+        // 禁区：识别器同样排除，这里各自点名（同一份结论两处可读，报错点更近）。
+        for (std::size_t i = first_node; i < split_; ++i)
+        {
+            const Node& node = nodes_[i];
+            if (node.spec.fold)
+                EX_FAIL("model program: fold segment in the tail（节点 " + std::to_string(i) + "）");
+            if (!node.spec.extras.empty())
+                EX_FAIL("model program: multi-output (extras) node in the tail（节点 " +
+                        std::to_string(i) + "）");
+            for (const auto& view : node.spec.views)
+                if (static_cast<ExprViewKind>(view.kind) == ExprViewKind::BatchCol)
+                    EX_FAIL("model program: batch_col view in the tail（节点 " + std::to_string(i) +
+                            "：列窗口会改按批偏移的列映射）");
+        }
+        const auto split = position_tail_split();
+        if (!split.proven)
+            EX_FAIL("model program: position tail is not proven（" + split.reason + "）");
+        if (first_node < split.first_node)
+            EX_FAIL("model program: tail start " + std::to_string(first_node) +
+                    " is before the proven start " + std::to_string(split.first_node));
+
+        // 位置轴在操作数里的载体。今日的派生只做**存储列维**：输出列要收窄的节点里，
+        // N 侧（矩阵乘右操作数）与同形操作数必须把位置放在列上；位置落在存储行维的
+        // 那几类（transB=1 的右操作数、批量矩阵乘的批内 N 维、行承载的同形操作数）
+        // 一律拒绝 —— 宁可不支持，也不在证不出方向上切。
+        for (std::size_t i = first_node; i < split_; ++i)
+        {
+            const Node& node = nodes_[i];
+            if (node.cols != axis) continue;
+            if (node.op == Op::Matmul || node.op == Op::MatmulBias)
+            {
+                const bool trans_b = node.params.size() > 1 && node.params[1] != 0;
+                if (trans_b) EX_FAIL("model program: position axis in a storage row dimension"
+                                     "（transB=1 的右操作数，节点 " + std::to_string(i) + "）");
+                continue;
+            }
+            if (node.op == Op::BatchedMatmul)
+                EX_FAIL("model program: position axis in a storage row dimension（批量矩阵乘的批内"
+                        " N 维今日证不出，节点 " + std::to_string(i) + "）");
+            if (node.spec.matmul)
+            {
+                if (node.spec.matmul->transB != 0)
+                    EX_FAIL("model program: position axis in a storage row dimension（融合段的 "
+                            "transB=1，节点 " + std::to_string(i) + "）");
+                if (static_cast<std::size_t>(node.spec.matmul->b_input) >= node.reads.size())
+                    EX_FAIL("model program: 融合段的右操作数不在节点输入里（节点 " +
+                            std::to_string(i) + "）");
+                continue;
+            }
+            for (auto slot : node.reads)
+            {
+                const auto& shape = buffers_[slot].shape;
+                if (shape.cols != axis && shape.rows == axis)
+                    EX_FAIL("model program: position axis in a storage row dimension（节点 " +
+                            std::to_string(i) + " 的操作数是 " + std::to_string(shape.rows) + "x" +
+                            std::to_string(shape.cols) + "）");
+            }
+        }
+
+        ModelProgram out;
+        out.kernel_ = true;
+        out.scratch_ = scratch_;
+        const bool identity = (offset == 0 && extent == axis);
+        const auto add_value = [&out](std::size_t rows, std::size_t cols, Role role) -> Slot
+        {
+            out.buffers_.push_back({Shape{rows, cols}, role});
+            return out.buffers_.size() - 1;
+        };
+        const auto push_node = [&out](Node node)
+        {
+            out.nodes_.push_back(std::move(node));
+            return out.nodes_.size() - 1;
+        };
+
+        // 区域外值 vs 区域内部值：一个槽的值来自区域外 ⇔ 它在尾段里从未写出，或它在
+        // 尾段里的首次写出是**就地写**（那是在区域外那块存储上改写）。
+        std::vector<std::size_t> first_write(buffers_.size(), nodes_.size());
+        std::vector<bool> in_place_written(buffers_.size(), false);
+        for (std::size_t i = first_node; i < split_; ++i)
+        {
+            const auto slot = nodes_[i].output;
+            if (slot >= buffers_.size())
+                EX_FAIL("model program: 尾段节点写出的槽不在计划里（节点 " + std::to_string(i) + "）");
+            if (first_write[slot] == nodes_.size()) first_write[slot] = i;
+            if (writes_in_place(nodes_[i].op)) in_place_written[slot] = true;
+        }
+        std::vector<bool> external(buffers_.size(), false);
+        for (std::size_t i = first_node; i < split_; ++i)
+            for (auto slot : nodes_[i].reads)
+            {
+                if (slot >= buffers_.size())
+                    EX_FAIL("model program: 尾段节点读到未登记的槽（节点 " + std::to_string(i) + "）");
+                const bool produced_here =
+                    first_write[slot] != nodes_.size() && !writes_in_place(nodes_[first_write[slot]].op);
+                if (!produced_here) external[slot] = true;
+            }
+
+        std::map<Slot, Slot> map;
+        std::vector<Slot> sources;
+        for (std::size_t slot = 0; slot < buffers_.size(); ++slot)
+        {
+            if (!external[slot]) continue;
+            const auto shape = buffers_[slot].shape;
+            const Role role =
+                buffers_[slot].role == Role::Temporary ? Role::Input : buffers_[slot].role;
+            const Slot bind = add_value(shape.rows, shape.cols, role);
+            sources.push_back(slot);
+            out.bindings_.push_back(bind);
+            Slot current = bind;
+            if (!identity && shape.cols == axis)
+            {
+                // 完整列宽 → 窄列块：转置把位置搬到存储行，行窗口即列区间，再转回来。
+                const Slot block = add_value(axis, shape.rows, Role::Temporary);
+                Node to_rows(Op::Transpose);
+                to_rows.reads = {current};
+                to_rows.output = block;
+                to_rows.rows = axis;
+                to_rows.cols = shape.rows;
+                push_node(std::move(to_rows));
+                const Slot window = add_value(extent, shape.rows, Role::Temporary);
+                Node slice(Op::Slice);
+                slice.reads = {block};
+                slice.output = window;
+                slice.params = {offset, extent};
+                slice.rows = extent;
+                slice.cols = shape.rows;
+                push_node(std::move(slice));
+                const Slot narrow = add_value(shape.rows, extent, Role::Temporary);
+                Node restore(Op::Transpose);
+                restore.reads = {window};
+                restore.output = narrow;
+                restore.rows = shape.rows;
+                restore.cols = extent;
+                push_node(std::move(restore));
+                current = narrow;
+            }
+            if (in_place_written[slot])
+            {
+                // 就地改写的是区域外的值：先克隆，别动调用方的张量。
+                const auto block = out.buffers_[current].shape;
+                const Slot copy = add_value(block.rows, block.cols, Role::Temporary);
+                Node clone(Op::Clone);
+                clone.reads = {current};
+                clone.output = copy;
+                clone.rows = block.rows;
+                clone.cols = block.cols;
+                push_node(std::move(clone));
+                current = copy;
+            }
+            map[slot] = current;
+        }
+
+        for (std::size_t i = first_node; i < split_; ++i)
+        {
+            const Node& source = nodes_[i];
+            Node node = source;
+            for (auto& slot : node.reads)
+            {
+                const auto it = map.find(slot);
+                if (it == map.end())
+                    EX_FAIL("model program: 尾段读到的槽没有区域内的对应值（节点 " +
+                            std::to_string(i) + "）");
+                slot = it->second;
+            }
+            const auto shape = buffers_[source.output].shape;
+            const std::size_t narrowed = shape.cols == axis ? extent : shape.cols;
+            if (writes_in_place(source.op))
+            {
+                const auto it = map.find(source.output);
+                if (it == map.end())
+                    EX_FAIL("model program: 尾段就地写到一个区域外没有克隆的槽（节点 " +
+                            std::to_string(i) + "）");
+                node.output = it->second;
+            }
+            else
+            {
+                node.output = add_value(shape.rows, narrowed, buffers_[source.output].role);
+                map[source.output] = node.output;
+            }
+            node.cols = narrowed;
+            if (node.op == Op::Literal && narrowed != shape.cols)
+            {
+                if (node.literal.size() != shape.rows * shape.cols)
+                    EX_FAIL("model program: 常量表长度与槽形状不符（节点 " + std::to_string(i) + "）");
+                std::vector<Scalar> narrow_column;
+                narrow_column.reserve(shape.rows * narrowed);
+                for (std::size_t r = 0; r < shape.rows; ++r)
+                    for (std::size_t c = 0; c < narrowed; ++c)
+                        narrow_column.push_back(node.literal[r * shape.cols + offset + c]);
+                node.literal = std::move(narrow_column);
+            }
+            push_node(std::move(node));
+        }
+
+        std::vector<bool> taken(buffers_.size(), false);
+        for (std::size_t i = first_node; i < split_; ++i)
+        {
+            const auto slot = nodes_[i].output;
+            if (taken[slot]) continue;
+            taken[slot] = true;
+            const bool observable = slot == logits_ || buffers_[slot].last_use >= split_;
+            if (!observable) continue;
+            out.results_.push_back(map.at(slot));
+        }
+        if (out.results_.empty())
+            EX_FAIL("model program: tail has no observable output（尾段写出的值都在区域内）");
+        for (std::size_t i = 0; i < out.nodes_.size(); ++i)
+            for (auto slot : out.nodes_[i].reads) out.buffers_[slot].last_use = i;
+        for (auto slot : out.results_) out.buffers_[slot].last_use = out.nodes_.size();
+        out.column_sources_ = std::move(sources);
+        out.plan_workspace();
         return out;
     }
 };
