@@ -1235,8 +1235,7 @@ public:
     //   · 位置轴落在操作数存储行维 [position axis in a storage row dimension]；
     //   · 尾段没有区域外可观察输出 [tail has no observable output]。
     [[nodiscard]] exstl::Result<ModelProgram>
-    restrict_position_columns(std::size_t first_node, std::size_t offset,
-                              std::size_t extent) const
+    restrict_position_columns(std::size_t first_node, std::size_t offset, std::size_t extent) const
     {
         if (kernel_)
             EX_FAIL("model program: 列窗口需要一个整步计划（primitive region 没有可分离尾段）");
@@ -1259,7 +1258,8 @@ public:
             bool open = false;
             for (std::size_t i = 0; i < first_node; ++i)
             {
-                if (nodes_[i].begin_local || nodes_[i].begin_mode != SavedExprMode::Off) open = true;
+                if (nodes_[i].begin_local || nodes_[i].begin_mode != SavedExprMode::Off)
+                    open = true;
                 if (nodes_[i].ends_region) open = false;
             }
             if (open)
@@ -1267,18 +1267,21 @@ public:
                         std::to_string(first_node) + " 之前有未闭合的区域）");
             for (std::size_t i = first_node; i < split_; ++i)
             {
-                if (nodes_[i].begin_local || nodes_[i].begin_mode != SavedExprMode::Off) open = true;
+                if (nodes_[i].begin_local || nodes_[i].begin_mode != SavedExprMode::Off)
+                    open = true;
                 if (nodes_[i].ends_region) open = false;
             }
-            if (open) EX_FAIL("model program: expression region straddles the tail boundary（尾段里"
-                              "有未闭合的区域）");
+            if (open)
+                EX_FAIL("model program: expression region straddles the tail boundary（尾段里"
+                        "有未闭合的区域）");
         }
         // 禁区：识别器同样排除，这里各自点名（同一份结论两处可读，报错点更近）。
         for (std::size_t i = first_node; i < split_; ++i)
         {
             const Node& node = nodes_[i];
             if (node.spec.fold)
-                EX_FAIL("model program: fold segment in the tail（节点 " + std::to_string(i) + "）");
+                EX_FAIL("model program: fold segment in the tail（节点 " + std::to_string(i) +
+                        "）");
             if (!node.spec.extras.empty())
                 EX_FAIL("model program: multi-output (extras) node in the tail（节点 " +
                         std::to_string(i) + "）");
@@ -1305,18 +1308,22 @@ public:
             if (node.op == Op::Matmul || node.op == Op::MatmulBias)
             {
                 const bool trans_b = node.params.size() > 1 && node.params[1] != 0;
-                if (trans_b) EX_FAIL("model program: position axis in a storage row dimension"
-                                     "（transB=1 的右操作数，节点 " + std::to_string(i) + "）");
+                if (trans_b)
+                    EX_FAIL("model program: position axis in a storage row dimension"
+                            "（transB=1 的右操作数，节点 " +
+                            std::to_string(i) + "）");
                 continue;
             }
             if (node.op == Op::BatchedMatmul)
                 EX_FAIL("model program: position axis in a storage row dimension（批量矩阵乘的批内"
-                        " N 维今日证不出，节点 " + std::to_string(i) + "）");
+                        " N 维今日证不出，节点 " +
+                        std::to_string(i) + "）");
             if (node.spec.matmul)
             {
                 if (node.spec.matmul->transB != 0)
                     EX_FAIL("model program: position axis in a storage row dimension（融合段的 "
-                            "transB=1，节点 " + std::to_string(i) + "）");
+                            "transB=1，节点 " +
+                            std::to_string(i) + "）");
                 if (static_cast<std::size_t>(node.spec.matmul->b_input) >= node.reads.size())
                     EX_FAIL("model program: 融合段的右操作数不在节点输入里（节点 " +
                             std::to_string(i) + "）");
@@ -1355,7 +1362,8 @@ public:
         {
             const auto slot = nodes_[i].output;
             if (slot >= buffers_.size())
-                EX_FAIL("model program: 尾段节点写出的槽不在计划里（节点 " + std::to_string(i) + "）");
+                EX_FAIL("model program: 尾段节点写出的槽不在计划里（节点 " + std::to_string(i) +
+                        "）");
             if (first_write[slot] == nodes_.size()) first_write[slot] = i;
             if (writes_in_place(nodes_[i].op)) in_place_written[slot] = true;
         }
@@ -1364,9 +1372,10 @@ public:
             for (auto slot : nodes_[i].reads)
             {
                 if (slot >= buffers_.size())
-                    EX_FAIL("model program: 尾段节点读到未登记的槽（节点 " + std::to_string(i) + "）");
-                const bool produced_here =
-                    first_write[slot] != nodes_.size() && !writes_in_place(nodes_[first_write[slot]].op);
+                    EX_FAIL("model program: 尾段节点读到未登记的槽（节点 " + std::to_string(i) +
+                            "）");
+                const bool produced_here = first_write[slot] != nodes_.size() &&
+                                           !writes_in_place(nodes_[first_write[slot]].op);
                 if (!produced_here) external[slot] = true;
             }
 
@@ -1456,7 +1465,8 @@ public:
             if (node.op == Op::Literal && narrowed != shape.cols)
             {
                 if (node.literal.size() != shape.rows * shape.cols)
-                    EX_FAIL("model program: 常量表长度与槽形状不符（节点 " + std::to_string(i) + "）");
+                    EX_FAIL("model program: 常量表长度与槽形状不符（节点 " + std::to_string(i) +
+                            "）");
                 std::vector<Scalar> narrow_column;
                 narrow_column.reserve(shape.rows * narrowed);
                 for (std::size_t r = 0; r < shape.rows; ++r)
@@ -1480,8 +1490,10 @@ public:
         if (out.results_.empty())
             EX_FAIL("model program: tail has no observable output（尾段写出的值都在区域内）");
         for (std::size_t i = 0; i < out.nodes_.size(); ++i)
-            for (auto slot : out.nodes_[i].reads) out.buffers_[slot].last_use = i;
-        for (auto slot : out.results_) out.buffers_[slot].last_use = out.nodes_.size();
+            for (auto slot : out.nodes_[i].reads)
+                out.buffers_[slot].last_use = i;
+        for (auto slot : out.results_)
+            out.buffers_[slot].last_use = out.nodes_.size();
         out.column_sources_ = std::move(sources);
         out.plan_workspace();
         return out;
