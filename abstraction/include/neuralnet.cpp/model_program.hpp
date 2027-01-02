@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "program_inputs.hpp"
+#include <exstl/assert.hpp>
 #include <bit>
 #include <cmath>
 #include <algorithm>
@@ -428,7 +429,7 @@ public:
     std::span<const Slot> saved_slots() const { return saved_; }
     std::size_t scatter_count() const { return std::ranges::count(nodes_, Op::Scatter, &Node::op); }
 
-    // ── D02-①：位置分块推导（**只推导与拒绝，不执行分块**）──────────────────
+    // ── D02-④/⑤：位置分块的预算推导（多缓冲 + 对齐；仍是纯推导）──────────────
     // 判据来自三件事：① 独立的位置轴 = split 点 logits 槽的列（每个位置一整列
     // 类别分数，位置之间不共享归约）；② 完整类别归约 = 一列里的全部行
     // （rows = 词表行数，类别方向不可切）；③ 消费者集合 = results_（外部可观察
@@ -437,46 +438,282 @@ public:
     //
     // 本函数不改计划、不分配、不执行；返回的是"能切多宽/切几块"或"为什么不能切
     // 以及最低需要多少字节"。capacity_bytes = 0 表示不声明预算（不需要分块）。
+    //
+    // 预算账目不是一个矩阵：一个位置块同时要覆盖四份存储 —— logits 块、激活块
+    // （H 的行，可证随位置轴缩放）、每位置归约临时、由该块导出的种子/梯度块。
+    // 每份存储是一次分配，各自按对齐粒度向上取整后再相加 ⇒ 预算变大块宽不减、
+    // 对齐变粗块宽不增。
+    enum class PositionBlockTier
+    {
+        Whole,        // 不需要分块：没声明预算，或整份放得下
+        Partial,      // 分块可行（1 <= block < 位置轴）
+        BelowMinimum, // 连一个位置（或外部要求的整份输出）都放不下
+        Unsupported   // 结构上没有位置轴 / 轴非法：不是预算档，是结构拒绝
+    };
+    // 账目里"占大头"的那一项。BelowMinimum 时用它回答"哪项吃掉了预算"，不靠文案。
+    enum class PositionBlockTerm
+    {
+        None,
+        Logits,
+        Activation,
+        Reduction,
+        Seed
+    };
+    [[nodiscard]] static constexpr const char* position_block_tier_name(PositionBlockTier tier)
+    {
+        switch (tier)
+        {
+        case PositionBlockTier::Whole: return "whole";
+        case PositionBlockTier::Partial: return "partial";
+        case PositionBlockTier::BelowMinimum: return "below-minimum";
+        case PositionBlockTier::Unsupported: return "unsupported";
+        }
+        return "unknown";
+    }
+    [[nodiscard]] static constexpr const char* position_block_term_name(PositionBlockTerm term)
+    {
+        switch (term)
+        {
+        case PositionBlockTerm::None: return "none";
+        case PositionBlockTerm::Logits: return "logits";
+        case PositionBlockTerm::Activation: return "activation";
+        case PositionBlockTerm::Reduction: return "reduction";
+        case PositionBlockTerm::Seed: return "seed";
+        }
+        return "unknown";
+    }
+
+    // 对齐粒度的默认值 = "没声明对齐"（不是任何设备数字）：真实对齐由调用方按
+    // 实际后端传入，抽象层不写死设备常数。
+    static constexpr std::size_t kDefaultPositionBlockAlignment = 1;
+
+    // 一个位置块除 logits 之外还要哪些随位置轴缩放的缓冲。计划只录 f32、只知道
+    // 自己那块输出；其余（H 块、归约临时、由该块导出的种子/梯度）属降低方案，
+    // 由调用方按实际 dtype 与活跃缓冲声明。activation_rows / seed_rows 可直接填
+    // provable_activation_rows() / provable_seed_rows()（计划能证明的那一份）。
+    struct PositionBlockAccount
+    {
+        std::size_t activation_rows = 0; // 0 = 声明这份缓冲不单独分配
+        std::size_t reduction_units = 0; // 每位置归约标量格数（列最大值 / 分母）
+        std::size_t seed_rows = 0;       // 每位置种子/梯度行数（dZ / dH 的行）
+        std::size_t alignment = kDefaultPositionBlockAlignment;
+    };
+
     struct PositionBlockPlan
     {
         std::size_t axis = 0;               // 位置轴长度（= logits 的列数）
         std::size_t block = 0;              // 每块位置数；0 = 不分块
         std::size_t blocks = 0;             // 块数；0 = 不分块
         std::size_t block_output_bytes = 0; // 每块输出字节（block == 0 时为 0）
-        std::size_t full_output_bytes = 0;  // 整份输出字节 = 类别行 × 位置 × 元素字节
+        std::size_t full_output_bytes = 0;  // 整份输出字节 = 类别行 * 位置 * 元素字节
         bool output_exposed = false;        // logits 在 results_ 里（调用方可见）
         std::string reason;                 // 非空 = 不能分块，附最低需求
+
+        // ── 追加（既有字段语义逐字不变）：三档判据与多缓冲账目 ──
+        PositionBlockTier tier = PositionBlockTier::Whole;
+        bool budget_declared = false;    // capacity_bytes != 0
+        std::size_t capacity_bytes = 0;  // 回显声明的预算
+        std::size_t classes = 0;         // 类别行数（= logits 的行数）
+        std::size_t element_bytes = 0;   // 计划元素字节（计划只录 f32）
+        std::size_t alignment = 1;       // 实际使用的对齐粒度（>= 1）
+        std::size_t activation_rows = 0; // 计入的激活行数（调用方声明）
+        std::size_t reduction_units = 0; // 计入的每位置归约标量格数
+        std::size_t seed_rows = 0;       // 计入的每位置种子/梯度行数
+        std::size_t position_bytes = 0;  // 一个位置覆盖全部缓冲的字节
+        std::size_t full_bytes = 0;      // 全部缓冲 * 全部位置（含对齐）
+        std::size_t block_bytes = 0;     // 每块合计字节（Partial 时有效）
+        std::size_t tail_block = 0;      // 尾块位置数（= block 表示尾块是满块）
+        std::size_t block_logits_bytes = 0;
+        std::size_t block_activation_bytes = 0;
+        std::size_t block_reduction_bytes = 0;
+        std::size_t block_seed_bytes = 0;
+        std::size_t minimum_bytes = 0;   // BelowMinimum：最低可行字节
+        std::size_t shortfall_bytes = 0; // BelowMinimum：还差多少
+        PositionBlockTerm dominant_term = PositionBlockTerm::None;
+        std::size_t dominant_bytes = 0;
     };
+
+private:
+    // 一份存储占多少字节（一个位置块的四份缓冲）。每份各自对齐：一块存储是一次
+    // 分配，字节数按对齐粒度向上取整后再相加，不是把整块总量对齐一次。
+    struct PositionBlockFootprint
+    {
+        std::size_t logits = 0;
+        std::size_t activation = 0;
+        std::size_t reduction = 0;
+        std::size_t seed = 0;
+        std::size_t total = 0;
+    };
+    static constexpr std::size_t kPositionBlockSizeMax = std::numeric_limits<std::size_t>::max();
+    // 加法/乘法一律饱和（超界钳到 SIZE_MAX）：溢出不回绕，块账目在任何形状下
+    // 都保持"位置数越大字节越多"，二分的比较才有效。
+    [[nodiscard]] static constexpr std::size_t position_block_add(std::size_t a, std::size_t b)
+    {
+        return a > kPositionBlockSizeMax - b ? kPositionBlockSizeMax : a + b;
+    }
+    [[nodiscard]] static constexpr std::size_t position_block_sub(std::size_t a, std::size_t b)
+    {
+        return a > b ? a - b : 0;
+    }
+    [[nodiscard]] static constexpr std::size_t position_block_mul(std::size_t a, std::size_t b)
+    {
+        return (a != 0 && b > kPositionBlockSizeMax / a) ? kPositionBlockSizeMax : a * b;
+    }
+    // 0 字节（这份缓冲不存在）仍是 0：不占一个对齐粒度。
+    [[nodiscard]] static constexpr std::size_t position_block_align(std::size_t bytes,
+                                                                   std::size_t alignment)
+    {
+        if (bytes == 0 || alignment <= 1) return bytes;
+        if (bytes > kPositionBlockSizeMax - (alignment - 1)) return kPositionBlockSizeMax;
+        const std::size_t padded = bytes + alignment - 1;
+        return padded / alignment * alignment;
+    }
+    [[nodiscard]] static constexpr PositionBlockFootprint
+    position_block_footprint(std::size_t positions, std::size_t classes,
+                             const PositionBlockAccount& account)
+    {
+        const std::size_t a = account.alignment;
+        const std::size_t e = sizeof(Scalar);
+        PositionBlockFootprint out;
+        out.logits = position_block_align(
+            position_block_mul(position_block_mul(classes, positions), e), a);
+        out.activation = position_block_align(
+            position_block_mul(position_block_mul(account.activation_rows, positions), e), a);
+        out.reduction = position_block_align(
+            position_block_mul(position_block_mul(account.reduction_units, positions), e), a);
+        out.seed = position_block_align(
+            position_block_mul(position_block_mul(account.seed_rows, positions), e), a);
+        out.total = position_block_add(position_block_add(out.logits, out.activation),
+                                       position_block_add(out.reduction, out.seed));
+        return out;
+    }
+    [[nodiscard]] static constexpr PositionBlockTerm
+    position_block_dominant(const PositionBlockFootprint& foot)
+    {
+        PositionBlockTerm term = PositionBlockTerm::None;
+        std::size_t best = 0;
+        if (foot.logits > best)
+        {
+            best = foot.logits;
+            term = PositionBlockTerm::Logits;
+        }
+        if (foot.activation > best)
+        {
+            best = foot.activation;
+            term = PositionBlockTerm::Activation;
+        }
+        if (foot.reduction > best)
+        {
+            best = foot.reduction;
+            term = PositionBlockTerm::Reduction;
+        }
+        if (foot.seed > best)
+        {
+            best = foot.seed;
+            term = PositionBlockTerm::Seed;
+        }
+        return term;
+    }
+    [[nodiscard]] static constexpr std::size_t
+    position_block_dominant_bytes(const PositionBlockFootprint& foot)
+    {
+        return std::max(std::max(foot.logits, foot.activation),
+                        std::max(foot.reduction, foot.seed));
+    }
+
+public:
+    // 可证随位置轴缩放的激活行数：logits 的最后一次前向写入节点的操作数里，列数
+    // 等于位置轴的那些存储（参数/梯度不算 —— 共享的嵌入或投影权重不随位置增长）。
+    // 多份同时命中就相加：宁可高估，不可漏计。0 = 计划无法证明（不猜）。
+    [[nodiscard]] std::size_t provable_activation_rows() const
+    {
+        if (kernel_) return 0;
+        const std::size_t cols = buffers_[logits_].shape.cols;
+        if (cols == 0) return 0;
+        std::size_t producer = nodes_.size();
+        for (std::size_t i = 0; i < split_; ++i)
+            if (nodes_[i].output == logits_) producer = i;
+        if (producer == nodes_.size()) return 0;
+        std::size_t rows = 0;
+        for (auto slot : nodes_[producer].reads)
+        {
+            if (slot == logits_ || slot >= buffers_.size()) continue;
+            const auto& buffer = buffers_[slot];
+            if (buffer.role == Role::Parameter || buffer.role == Role::Gradient) continue;
+            if (buffer.shape.rows == 0 || buffer.shape.cols != cols) continue;
+            rows = position_block_add(rows, buffer.shape.rows);
+        }
+        return rows;
+    }
+    // 可证随位置轴缩放的种子行数：split 建立的 logits 上游种子槽（列数 = 位置轴）。
+    // 0 = 没有 split 点或列数不符。
+    [[nodiscard]] std::size_t provable_seed_rows() const
+    {
+        if (kernel_ || upstream_ >= buffers_.size()) return 0;
+        const std::size_t cols = buffers_[logits_].shape.cols;
+        const auto& seed = buffers_[upstream_];
+        if (cols == 0 || seed.shape.rows == 0 || seed.shape.cols != cols) return 0;
+        return seed.shape.rows;
+    }
 
     // position_count = 调用方**声明**的位置数（0 = 不声明、不校验）。计划的 split
     // 张量只给出列数，"列数就是位置数"无法由计划自证（本仓夹具里 rows*cols 与
     // d_model*cols 会数值重合），所以位置数必须由调用方声明后才可证伪。
     [[nodiscard]] PositionBlockPlan position_block_plan(std::size_t capacity_bytes,
-                                                         std::size_t position_count = 0) const
+                                                        std::size_t position_count = 0) const
+    {
+        // 不声明额外账目 = 只算计划自己那块输出。这个默认口径逐字等于引入多缓冲
+        // 之前的预算（既有调用点与断言不变）。
+        return position_block_plan(capacity_bytes, position_count, PositionBlockAccount{});
+    }
+
+    [[nodiscard]] PositionBlockPlan position_block_plan(std::size_t capacity_bytes,
+                                                        std::size_t position_count,
+                                                        const PositionBlockAccount& account) const
     {
         PositionBlockPlan out;
+        out.budget_declared = capacity_bytes != 0;
+        out.capacity_bytes = capacity_bytes;
+        out.element_bytes = sizeof(Scalar);
+        out.alignment = account.alignment > 1 ? account.alignment : 1;
+        out.activation_rows = account.activation_rows;
+        out.reduction_units = account.reduction_units;
+        out.seed_rows = account.seed_rows;
+        // 声明的账目不得低于可证明的那一份：低估预算会让分块超支。0 = 显式声明
+        // "这份缓冲不单独分配"（H 被就地消费、种子就地写回 logits 块）。
+        EX_ASSERT_ALWAYS(account.activation_rows == 0 ||
+                             account.activation_rows >= provable_activation_rows(),
+                         "position block: activation rows below the provable position-scaled rows");
+        EX_ASSERT_ALWAYS(account.seed_rows == 0 || account.seed_rows >= provable_seed_rows(),
+                         "position block: seed rows below the provable position-scaled rows");
         // primitive region 没有 split 点，也就没有"损失之前的最后一个矩阵乘"，
         // 位置轴无从确定。
         if (kernel_)
         {
+            out.tier = PositionBlockTier::Unsupported;
             out.reason = "计划没有可切分的位置轴（primitive region 没有 split 点）";
             return out;
         }
         const auto [rows, cols] = buffers_[logits_].shape;
         out.axis = cols;
+        out.classes = rows;
         out.output_exposed = std::ranges::find(results_, logits_) != results_.end();
+        out.position_bytes = position_block_footprint(1, rows, account).total;
+        out.full_bytes = position_block_footprint(cols, rows, account).total;
         // 先校验类别行本身：rows 为 0 让下面的除法失去定义，rows 落不进元素
         // 字节域则乘法溢出。
-        if (!rows || rows > std::numeric_limits<std::size_t>::max() / sizeof(Scalar))
+        if (!rows || rows > kPositionBlockSizeMax / sizeof(Scalar))
         {
+            out.tier = PositionBlockTier::Unsupported;
             out.reason = "类别行装不满一个位置（rows = " + std::to_string(rows) + "）";
             return out;
         }
         const std::size_t row_bytes = rows * sizeof(Scalar);
-        constexpr auto kMax = std::numeric_limits<std::size_t>::max();
-        out.full_output_bytes = cols > kMax / row_bytes ? kMax : cols * row_bytes;
+        out.full_output_bytes =
+            cols > kPositionBlockSizeMax / row_bytes ? kPositionBlockSizeMax : cols * row_bytes;
         if (!cols)
         {
+            out.tier = PositionBlockTier::Unsupported;
             out.reason = "位置轴为空（logits 没有位置列）";
             return out;
         }
@@ -484,6 +721,7 @@ public:
         if (!capacity_bytes) return out;
         if (position_count != 0 && position_count != cols)
         {
+            out.tier = PositionBlockTier::Unsupported;
             out.reason = "split 张量列数（" + std::to_string(cols) + "）与声明的位置数（" +
                          std::to_string(position_count) +
                          "）不符——无法证明该轴是位置轴，分块推导拒绝";
@@ -492,22 +730,49 @@ public:
         // 消费者要求整份输出时，预算连输出都放不下就没有任何可行分块。
         if (out.output_exposed && out.full_output_bytes > capacity_bytes)
         {
+            const auto whole = position_block_footprint(cols, rows, account);
+            out.tier = PositionBlockTier::BelowMinimum;
+            out.minimum_bytes = out.full_bytes;
+            out.shortfall_bytes = position_block_sub(out.minimum_bytes, capacity_bytes);
+            out.dominant_term = position_block_dominant(whole);
+            out.dominant_bytes = position_block_dominant_bytes(whole);
             out.reason = "外部要求完整输出，预算连输出都放不下（最低需要 " +
-                         std::to_string(out.full_output_bytes) + " 字节）";
+                         std::to_string(out.minimum_bytes) + " 字节）";
             return out;
         }
-        const std::size_t block = capacity_bytes / row_bytes;
-        if (!block)
+        // 账目随位置数单调不减 ⇒ 二分求最大可行块宽（饱和算术保证超界仍可比）。
+        std::size_t low = 0, high = cols;
+        while (low < high)
         {
-            out.reason = "预算不足一个位置的完整类别行（最低需要 " + std::to_string(row_bytes) +
-                         " 字节/位置）";
+            const std::size_t mid = low + (high - low + 1) / 2;
+            if (position_block_footprint(mid, rows, account).total <= capacity_bytes) low = mid;
+            else high = mid - 1;
+        }
+        if (low == 0)
+        {
+            const auto one = position_block_footprint(1, rows, account);
+            out.tier = PositionBlockTier::BelowMinimum;
+            out.minimum_bytes = out.position_bytes;
+            out.shortfall_bytes = position_block_sub(out.minimum_bytes, capacity_bytes);
+            out.dominant_term = position_block_dominant(one);
+            out.dominant_bytes = position_block_dominant_bytes(one);
+            out.reason = "预算不足一个位置的全部缓冲（最低需要 " +
+                         std::to_string(out.minimum_bytes) + " 字节/位置）";
             return out;
         }
-        // 整份输出一次放得下 ⇒ 没有切分收益，按不分块回答。
-        if (block >= cols) return out;
-        out.block = block;
-        out.block_output_bytes = block * row_bytes;
-        out.blocks = cols / block + (cols % block ? 1 : 0);
+        // 整份输出一次放得下 ⇒ 没有切分收益，按不分块回答（tier 默认 Whole）。
+        if (low >= cols) return out;
+        const auto foot = position_block_footprint(low, rows, account);
+        out.tier = PositionBlockTier::Partial;
+        out.block = low;
+        out.blocks = cols / low + (cols % low != 0 ? 1 : 0);
+        out.tail_block = cols % low != 0 ? cols % low : low;
+        out.block_bytes = foot.total;
+        out.block_logits_bytes = foot.logits;
+        out.block_activation_bytes = foot.activation;
+        out.block_reduction_bytes = foot.reduction;
+        out.block_seed_bytes = foot.seed;
+        out.block_output_bytes = position_block_mul(low, row_bytes);
         return out;
     }
 };
