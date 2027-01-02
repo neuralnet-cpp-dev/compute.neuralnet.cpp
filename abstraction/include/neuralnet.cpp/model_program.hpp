@@ -654,8 +654,19 @@ private:
 
     struct TailVerdictOf
     {
+        // 位置轴收缩的部分和是不是可累加的（反向区判据）。None = 不涉及位置轴收缩。
+        enum class Accumulation
+        {
+            None,
+            InPlaceGradient, // 就地写进梯度槽：每次执行都是累加
+            PartialSum       // 产出临时量：读者必须在段内，且最终落进梯度槽
+        };
         TailVerdict verdict = TailVerdict::Coupling;
         std::string cause;  // 稳定英文小写名（算子名 / 视图名 / 归约名）；可断言、无数字
+        // 该节点沿**位置轴**收缩（前向判据因此判它 Coupling/Reject）。反向区里它是
+        // 可加性的来源：块划分把收缩轴切成互不相交的段，部分和天然可加。
+        bool contracts_axis = false;
+        Accumulation accumulating = Accumulation::None;
     };
 
     [[nodiscard]] static constexpr const char* tail_op_name(Op op)
@@ -781,7 +792,8 @@ private:
             return {TailVerdict::Coupling, "batch_col"};
         case ExprViewKind::RowReduceSum:
         case ExprViewKind::RowReduceMax:
-            return {TailVerdict::Reject, "row-indexed view in the tail: " + name};
+            // 行取值视图沿列求和/求最大 ⇒ 位置轴收缩（反向区里可累加），前向判据仍拒绝。
+            return {TailVerdict::Reject, "row-indexed view in the tail: " + name, true};
         case ExprViewKind::RowGather:
         case ExprViewKind::Transpose:
             return {TailVerdict::Reject, "unproven view in the tail: " + name};
@@ -803,7 +815,7 @@ private:
         const std::size_t k_a = trans_a ? a_rows : a_cols;
         const std::size_t k_b = trans_b ? b_cols : b_rows;
         if (k_a == axis || k_b == axis)
-            return {TailVerdict::Coupling, "matmul contracting the position axis"};
+            return {TailVerdict::Coupling, "matmul contracting the position axis", true};
         // 收缩维不在位置轴上 ⇒ 逐列独立。输出列是不是位置轴由形状判据（尾段形状检查）
         // 判定，这里不重复裁决。
         return {TailVerdict::Separable, {}};
@@ -827,7 +839,7 @@ private:
         {
             const auto op = static_cast<ExprOp>(ins.op);
             if (op == ExprOp::RowSum || op == ExprOp::RowMax)
-                return {TailVerdict::Coupling, tail_expr_op_name(op)};
+                return {TailVerdict::Coupling, tail_expr_op_name(op), true};
         }
         for (const auto& view : spec.views)
         {
@@ -917,13 +929,15 @@ private:
         //   Scatter      scatter_add_rows：Gather 的伴随，按索引流写行
         //   View         reshape 只存在于 primitive region（kernel_ 已拒绝），列域可任意重解释
         // 其余（含未来新增算子）同样按不成对处理。
+        case Op::RowReduce:
+            // row_reduce_sum：沿列累加成 (rows,1) ⇒ 位置轴收缩（反向区里可累加）。
+            return {TailVerdict::Coupling, tail_op_name(node.op), true};
         case Op::Transpose:
         case Op::Rearrange:
         case Op::Im2col:
         case Op::Col2im:
         case Op::ScanPrefix:
         case Op::ScanSuffix:
-        case Op::RowReduce:
         case Op::Gather:
         case Op::Scatter:
         case Op::View:
@@ -1218,6 +1232,282 @@ public:
         out.proven = true;
         out.first_node = start;
         out.coupling_before = stopping;
+        return out;
+    }
+
+    // 反向区的单节点判据：前向的"逐列独立"换成"逐列独立**或**位置轴收缩可累加"。
+    [[nodiscard]] TailVerdictOf backward_node_verdict(const Node& node, std::size_t axis) const
+    {
+        TailVerdictOf verdict = tail_node_verdict(node, axis);
+        if (!verdict.contracts_axis) return verdict;
+        // 收缩证不出来就别当可累加：位置轴必须真的出现在某个操作数的存储列上。
+        bool position_operand = false;
+        for (auto slot : node.reads)
+            if (slot < buffers_.size() && buffers_[slot].shape.cols == axis)
+                position_operand = true;
+        if (!position_operand)
+        {
+            verdict.verdict = TailVerdict::Reject;
+            verdict.cause = "position-axis contraction without a position-shaped operand";
+            return verdict;
+        }
+        const bool in_place = writes_in_place(node.op);
+        const Role role =
+            node.output < buffers_.size() ? buffers_[node.output].role : Role::Temporary;
+        if (in_place && role == Role::Gradient)
+        {
+            verdict.verdict = TailVerdict::Separable;
+            verdict.accumulating = TailVerdictOf::Accumulation::InPlaceGradient;
+            return verdict;
+        }
+        if (!in_place && role == Role::Temporary)
+        {
+            verdict.verdict = TailVerdict::Separable;
+            verdict.accumulating = TailVerdictOf::Accumulation::PartialSum;
+            return verdict;
+        }
+        verdict.verdict = TailVerdict::Reject;
+        verdict.cause = "position-axis contraction that neither accumulates into a gradient nor "
+                        "stays a temporary: " +
+                        std::string(tail_op_name(node.op));
+        return verdict;
+    }
+
+    // ── D02 期③ 步 B：块内反向的识别器（累积型收缩）─────────────────────────
+    // 前向尾段的判据是"每个输出列只读自己那一列"。反向区里这条必然不成立：每个进入
+    // 梯度的量都沿位置轴收缩（dW = dY·Hᵀ、db = Σ_t dY、dγ = Σ_t …）。收缩本身不是
+    // 障碍 —— 块划分把收缩轴切成互不相交的段，**部分和天然可加**；障碍只有一个：
+    // 部分和不能逃逸到非累积目的地。
+    //
+    // 三段判据，全部 fail-closed：
+    //   ① 段内每个节点要么逐列独立（前向判据），要么是"位置轴收缩"且满足下列之一：
+    //      · 就地写进 `Role::Gradient`（每次执行都是累加，跑 blocks 次正好是全部块和）；
+    //      · 产出临时量，且**它的每个读者都在段内**、读者本身也就地累加进梯度槽
+    //        （部分和只活一段，出段即拒绝）。
+    //   ② 上游种子（`upstream_`）的**全部读者都在段内**：块执行只提供上游的窄块，
+    //      段外再读它就得为全部位置物化一份完整种子，分块的意义就没了。
+    //   ③ 锚：段里写出、跨出段的值中，**位置形（cols == 位置轴）的恰有一个**，其余跨界
+    //      值只能进梯度槽；且该位置形值与某个"前向尾段外部值"同形（同一层的输入梯度）。
+    //      取**满足锚点的最小**切点（更靠右的切点留给 D04 的切分合并，不在这里猜）。
+    //
+    // 返回值：`start` = 反向区起点（恒 = split_）、`end_node` = 段末（开区间）、
+    // `boundary` = 跨出段的位置形值（原计划槽号）、`accumulating` / `partial_sums`
+    // 分别是"就地累加进梯度"与"段内部分和"的节点下标（驱动器按它记账）。
+    struct PositionTailBackwardSplit
+    {
+        bool proven = false;
+        std::string reason;
+        std::size_t start = 0;
+        std::size_t end_node = 0;
+        std::size_t axis = 0;
+        Slot boundary = 0;
+        std::vector<std::size_t> accumulating;
+        std::vector<std::size_t> partial_sums;
+    };
+
+    [[nodiscard]] PositionTailBackwardSplit position_tail_backward_split() const
+    {
+        PositionTailBackwardSplit out;
+        if (kernel_)
+        {
+            out.reason = "plan is a primitive region (no backward split)";
+            return out;
+        }
+        if (split_ == 0 || split_ > nodes_.size())
+        {
+            out.reason = "plan has no forward or backward split";
+            return out;
+        }
+        if (logits_ >= buffers_.size())
+        {
+            out.reason = "plan has no logits slot";
+            return out;
+        }
+        const std::size_t axis = buffers_[logits_].shape.cols;
+        out.axis = axis;
+        if (axis == 0)
+        {
+            out.reason = "logits has no position columns";
+            return out;
+        }
+        const PositionTailSplit forward = position_tail_split();
+        if (!forward.proven)
+        {
+            out.reason = "forward tail is not proven: " + forward.reason;
+            return out;
+        }
+        if (split_ >= nodes_.size())
+        {
+            out.reason = "plan has no backward region";
+            return out;
+        }
+        if (upstream_ >= buffers_.size())
+        {
+            out.reason = "plan has no upstream slot";
+            return out;
+        }
+
+        // 首写者：就地写不改首写者（它在区域外的存储上改写）。
+        std::vector<std::size_t> first_write(buffers_.size(), nodes_.size());
+        std::vector<bool> written(buffers_.size(), false);
+        for (std::size_t i = 0; i < nodes_.size(); ++i)
+        {
+            const auto slot = nodes_[i].output;
+            if (slot >= buffers_.size())
+            {
+                out.reason = "backward node writes an unrecorded slot";
+                return out;
+            }
+            if (written[slot]) continue;
+            first_write[slot] = i;
+            written[slot] = true;
+        }
+        std::vector<std::vector<std::size_t>> readers(buffers_.size());
+        for (std::size_t i = 0; i < nodes_.size(); ++i)
+            for (auto slot : nodes_[i].reads)
+                if (slot < readers.size()) readers[slot].push_back(i);
+        // "跨出段"只按**真实读者**判：计划的返回值（dx_/logits_）被生命周期钉住、
+        // 其 last_use 会被写成 nodes_.size()，按 last_use 判会把"没人读"错当跨界。
+        std::vector<std::size_t> last_reader(buffers_.size(), 0);
+        std::vector<bool> read_by_node(buffers_.size(), false);
+        for (std::size_t slot = 0; slot < readers.size(); ++slot)
+            for (auto i : readers[slot])
+            {
+                last_reader[slot] = std::max(last_reader[slot], i);
+                read_by_node[slot] = true;
+            }
+
+        std::size_t last_upstream_read = split_;
+        for (auto i : readers[upstream_])
+            last_upstream_read = std::max(last_upstream_read, i);
+        if (readers[upstream_].empty() || last_upstream_read < split_)
+        {
+            out.reason = "the upstream seed is never read in the backward region";
+            return out;
+        }
+
+        std::string first_failure;
+        for (std::size_t stop = std::max(split_ + 1, last_upstream_read + 1); stop <= nodes_.size();
+             ++stop)
+        {
+            // ① 段内节点逐一过反向判据。段只能向右扩，一旦有节点不过 ⇒ 更长的段也不过。
+            bool ok = true;
+            std::vector<std::size_t> accumulating, partial;
+            for (std::size_t i = split_; i < stop; ++i)
+            {
+                const TailVerdictOf verdict = backward_node_verdict(nodes_[i], axis);
+                if (verdict.verdict != TailVerdict::Separable)
+                {
+                    ok = false;
+                    if (first_failure.empty())
+                        first_failure = "backward op " + std::string(tail_op_name(nodes_[i].op)) +
+                                        " at node " + std::to_string(i) +
+                                        " is not accumulating: " + verdict.cause;
+                    break;
+                }
+                if (verdict.accumulating == TailVerdictOf::Accumulation::InPlaceGradient)
+                    accumulating.push_back(i);
+                else if (verdict.accumulating == TailVerdictOf::Accumulation::PartialSum)
+                    partial.push_back(i);
+            }
+            if (!ok) break;
+            // ② 部分和的读者必须都在段内，而且每个读者本身要么就地累加进梯度，要么也是
+            //    段内部分和（链条只许留在段里）。
+            bool escaped = false;
+            for (auto i : partial)
+            {
+                for (auto j : readers[nodes_[i].output])
+                {
+                    if (j >= stop)
+                    {
+                        escaped = true;
+                        if (first_failure.empty())
+                            first_failure = "partial sum of node " + std::to_string(i) +
+                                            " is read outside the backward tail (node " +
+                                            std::to_string(j) + ")";
+                        break;
+                    }
+                    const Node& reader = nodes_[j];
+                    const bool in_place_gradient = writes_in_place(reader.op) &&
+                                                   reader.output < buffers_.size() &&
+                                                   buffers_[reader.output].role == Role::Gradient;
+                    const bool chained = std::ranges::find(partial, j) != partial.end();
+                    if (!in_place_gradient && !chained)
+                    {
+                        escaped = true;
+                        if (first_failure.empty())
+                            first_failure = "partial sum of node " + std::to_string(i) +
+                                            " flows into a non-accumulating node " +
+                                            std::to_string(j);
+                        break;
+                    }
+                }
+                if (escaped) break;
+            }
+            if (escaped) continue;
+            // ③ 锚：跨界值里位置形的恰一个，其余只能是梯度槽。
+            Slot boundary = buffers_.size();
+            std::size_t position_crossings = 0;
+            std::string anchor_failure;
+            for (std::size_t slot = 0; slot < buffers_.size(); ++slot)
+            {
+                if (!written[slot] || !read_by_node[slot]) continue;
+                if (first_write[slot] < split_ || first_write[slot] >= stop) continue;
+                if (last_reader[slot] < stop) continue;
+                if (buffers_[slot].shape.cols == axis)
+                {
+                    ++position_crossings;
+                    boundary = slot;
+                    continue;
+                }
+                if (buffers_[slot].role != Role::Gradient)
+                    anchor_failure = "a non-gradient value leaves the backward tail: slot " +
+                                     std::to_string(slot) + " (" +
+                                     std::to_string(buffers_[slot].shape.rows) + "x" +
+                                     std::to_string(buffers_[slot].shape.cols) + ")";
+            }
+            if (anchor_failure.empty() && position_crossings != 1)
+                anchor_failure = "backward tail exports " + std::to_string(position_crossings) +
+                                 " position-shaped values at node " + std::to_string(stop) +
+                                 " (expected exactly 1)";
+            if (!anchor_failure.empty())
+            {
+                if (first_failure.empty()) first_failure = anchor_failure;
+                continue;
+            }
+            // 形状对拍：边界值要和前向尾段的某个**外部**位置形值同形（同一层的输入梯度）。
+            const auto boundary_shape = buffers_[boundary].shape;
+            bool matches_forward_external = false;
+            for (std::size_t i = forward.first_node; i < split_ && !matches_forward_external; ++i)
+                for (auto slot : nodes_[i].reads)
+                {
+                    if (slot >= buffers_.size()) continue;
+                    const bool produced_in_tail = written[slot] &&
+                                                  first_write[slot] >= forward.first_node &&
+                                                  first_write[slot] < split_;
+                    if (produced_in_tail) continue;
+                    const auto& shape = buffers_[slot].shape;
+                    if (shape.cols == axis && shape.rows == boundary_shape.rows)
+                        matches_forward_external = true;
+                }
+            if (!matches_forward_external)
+            {
+                if (first_failure.empty())
+                    first_failure = "the value leaving the backward tail (" +
+                                    std::to_string(boundary_shape.rows) + "x" +
+                                    std::to_string(boundary_shape.cols) +
+                                    ") does not match any forward-tail external value";
+                continue;
+            }
+            out.proven = true;
+            out.start = split_;
+            out.end_node = stop;
+            out.boundary = boundary;
+            out.accumulating = std::move(accumulating);
+            out.partial_sums = std::move(partial);
+            return out;
+        }
+        out.reason = first_failure.empty() ? "no backward tail candidate" : first_failure;
         return out;
     }
 
