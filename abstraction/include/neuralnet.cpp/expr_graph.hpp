@@ -1605,6 +1605,273 @@ enumerate_reduction_splits(const ExprGraph& g, std::span<const FusedKernel> base
     return out;
 }
 
+// ── 输入域逆推（D04 第四轮：输出 tile → 输入域）──────────────────────────
+// 给定图里某个节点 + 该节点输出的一个 tile（行 × 列半开区间），按 ExprSpec 的视图
+// 寻址规则逆推**每个输入槽**必须读到的输入域：能证明就给精确区间，证不出就带理由
+// 拒绝（与归约切点同一风格：`proven == false` 时 `domains` 为空、`reason` 非空）。
+//
+// 为什么以「输入槽」为单位：视图是逐槽的寻址规则（`spec.views[i]` 与
+// `dep_of_input[i]` / `input_tensors[i]` 一一对应），域也只能逐槽给出。指令里的
+// `Input(i)` 操作数只表示"读第 i 槽"，不改变该槽的寻址规则。
+//
+// 只证地址与行位置无关的视图（判据只看结构：视图种类、指令算子种类、有无 matmul
+// 段、有无 fold；不含设备量、名字、文件名）：
+//   · Linear / HeadGroup：恒等寻址 ⇒ 输入 tile 就是输出 tile（**不扩也不缩**）；
+//   · ColBroadcast：输入是 (1, cols) 列向量，读 b[c] ⇒ 行域恒为整行（[0,1)）、
+//     列域 = 输出列 tile；
+//   · ColReduceSum / ColReduceMax：该输入先被归约成 (1, cols) 再广播，每个输出元素
+//     都依赖整列 ⇒ 返回该输入列的**完整行域**。它与"节点输出是归约向量"是两件事
+//     （后者见下面的拒绝项）：广播形态的节点输出仍是整网格，逐 tile 的域有界。
+// 其余视图（RowMod / RotateHalf / RowAccess / Transpose / GroupedReduce* /
+// RowBroadcast / RowReduce* / BatchMod / RowGather / BatchCol）的读取地址含行号，
+// 或按行分组、跨行取值，输出 tile 不约束输入行域 ⇒ 拒绝。白名单之外的视图种类同样
+// 拒绝：新增视图必须显式评审可逆推性，不靠"没列进黑名单"默认放行。
+//
+// 归约**指令**（ColSum/ColMax/RowSum/RowMax）是视图之外的第二条扩域来源：输出元素
+// 读的是归约结果，它依赖被归约寄存器所引用的每个槽的整条归约轴。这里按寄存器 → 槽
+// 的依赖掩码把它折成"该槽整列 / 整行"，与视图域取**并**（同一槽可能既被逐元素读、
+// 又被归约读，覆盖会让域变小 = 少读）。掩码按指令序前向传递；canonical spec 的
+// 依赖序由 validate 保证，前向引用属非法 spec，不在本函数重复判定。
+//
+// 不在本函数范围内：① 跨线程 / 跨工作组 / 跨队列 / 宿主可见的依赖标注（D04 的另一
+// 半）；② 输入存储形状的核对——域只在"视图映射"这一层给出，存储形状对不上属录制期
+// 错误；③ 行归约视图（RowReduce*）的域本可给出（行带 × 整列），但本卡只落列域规则，
+// 故记为拒绝而不给一个没人验证的形态。
+struct InputDomainRect
+{
+    std::size_t row_begin = 0;
+    std::size_t row_end = 0;   // 半开
+    std::size_t col_begin = 0;
+    std::size_t col_end = 0;   // 半开
+};
+
+// 一个输入槽的域。`operand_index` = **输入槽下标**（与 `spec.views` / 节点的
+// `dep_of_input` / `input_tensors` 同序，不是指令里操作数的位置）；`node` = 该槽的
+// 来源图节点下标，-1 = 图外输入。
+struct InputDomainOperand
+{
+    int operand_index = 0;
+    int node = -1;
+    InputDomainRect rect;
+};
+
+struct InputDomainDerivation
+{
+    bool proven = false;
+    std::string reason;                        // proven == true 时为空
+    std::vector<InputDomainOperand> domains;   // 按 operand_index 升序；proven == false 时为空
+};
+
+namespace input_domain_detail
+{
+
+// 视图种类名：只用于拒绝理由的可定位文本（判据本身只认枚举值）。逐枚举显式列出、
+// 末尾再兜底——将来新增视图种类会因 -Wswitch 编译失败而必须过一遍可逆推性评审。
+[[nodiscard]] inline const char* view_name(ExprViewKind k) noexcept
+{
+    switch (k)
+    {
+    case ExprViewKind::Linear: return "Linear";
+    case ExprViewKind::HeadGroup: return "HeadGroup";
+    case ExprViewKind::ColBroadcast: return "ColBroadcast";
+    case ExprViewKind::ColReduceSum: return "ColReduceSum";
+    case ExprViewKind::ColReduceMax: return "ColReduceMax";
+    case ExprViewKind::RowReduceSum: return "RowReduceSum";
+    case ExprViewKind::RowReduceMax: return "RowReduceMax";
+    case ExprViewKind::RotateHalf: return "RotateHalf";
+    case ExprViewKind::RowMod: return "RowMod";
+    case ExprViewKind::RowAccess: return "RowAccess";
+    case ExprViewKind::RowBroadcast: return "RowBroadcast";
+    case ExprViewKind::RowGather: return "RowGather";
+    case ExprViewKind::BatchMod: return "BatchMod";
+    case ExprViewKind::BatchCol: return "BatchCol";
+    case ExprViewKind::GroupedReduceSum: return "GroupedReduceSum";
+    case ExprViewKind::GroupedReduceMax: return "GroupedReduceMax";
+    case ExprViewKind::Transpose: return "Transpose";
+    }
+    return "Unknown";
+}
+
+} // namespace input_domain_detail
+
+[[nodiscard]] inline InputDomainDerivation derive_input_domains(const ExprGraph& g, int node,
+                                                               const InputDomainRect& output_tile)
+{
+    InputDomainDerivation out;
+    if (g.nodes.empty())
+    {
+        out.reason = "graph has no nodes";
+        return out;
+    }
+    if (node < 0 || static_cast<std::size_t>(node) >= g.nodes.size())
+    {
+        out.reason = "node index " + std::to_string(node) + " is outside the graph (" +
+                     std::to_string(g.nodes.size()) + " nodes)";
+        return out;
+    }
+    const ExprGraphNode& n = g.nodes[static_cast<std::size_t>(node)];
+    const ExprSpec& s = n.spec;
+
+    // 归约向量的输出不是可切网格：每个 tile 都要整条归约轴，切了不缩小读集；段合并的
+    // 代数前提（结合 + 交换 + 单位元）归归约切点（C4/C5），本卡不重复判定。
+    if (n.vector_out)
+    {
+        out.reason = "the node output is a reduction vector, one output tile cannot be pushed back "
+                     "to a bounded input domain, segmented merge belongs to the reduction "
+                     "split card";
+        return out;
+    }
+    // fold：行标量态跨块进位 ⇒ 每个输出行依赖整条收缩轴，(行, 列) tile 不起约束作用
+    if (s.fold)
+    {
+        out.reason = "the node carries a fold segment, cross-block state makes every output row "
+                     "depend on the whole contraction axis, no tile-local input domain";
+        return out;
+    }
+    // matmul 头：元素链读的是 C(r,c)，每个输出元素都要整条收缩轴 K；沿 K 切属位置分块
+    if (s.matmul)
+    {
+        out.reason = "the node carries a matmul segment, the elementwise chain reads the whole "
+                     "contraction axis, per-tile domains need position blocking";
+        return out;
+    }
+    // 多输出（写穿 extras）：一个输出 tile 不描述其它输出槽的输入需求，域会算小
+    if (!s.extras.empty())
+    {
+        out.reason =
+            "the spec materialises extra outputs, one output tile does not describe their input "
+            "domain";
+        return out;
+    }
+    // 半开区间的两条几何前提。越界 tile 逆推出的域会让读端越界读 ⇒ 拒绝而不钳到边界
+    // （钳完是一个没人需要的域，还掩盖了调用方的形状错误）
+    if (output_tile.row_begin >= output_tile.row_end ||
+        output_tile.col_begin >= output_tile.col_end)
+    {
+        out.reason = "output tile is not a non-empty half-open rectangle";
+        return out;
+    }
+    if (output_tile.row_end > n.rows || output_tile.col_end > n.cols)
+    {
+        out.reason = "output tile exceeds the node output grid (" + std::to_string(n.rows) + ", " +
+                     std::to_string(n.cols) + "), a derived domain would read out of bounds";
+        return out;
+    }
+    if (s.views.size() != n.dep_of_input.size())
+    {
+        out.reason = "node input slots do not match the spec views, the input grid is unbound";
+        return out;
+    }
+    const std::size_t slots = s.views.size();
+    if (slots > 32)
+    {
+        out.reason = "the spec has more input slots than the dependency mask carries (" +
+                     std::to_string(slots) + ")";
+        return out;
+    }
+
+    // 每槽的域规则：in_rows = 该槽存储的行数；rows_all / cols_all = "整条轴"（视图或
+    // 归约指令要求的），否则取输出 tile 的对应边。
+    std::vector<std::size_t> in_rows(slots, n.rows);
+    std::vector<std::uint8_t> rows_all(slots, 0);
+    std::vector<std::uint8_t> cols_all(slots, 0);
+
+    for (std::size_t i = 0; i < slots; ++i)
+    {
+        const auto vk = static_cast<ExprViewKind>(s.views[i].kind);
+        switch (vk)
+        {
+        case ExprViewKind::Linear:
+        case ExprViewKind::HeadGroup:
+            break;   // 恒等寻址：行 / 列边界都直接来自 tile
+        case ExprViewKind::ColBroadcast:
+            in_rows[i] = 1;   // (1, cols) 列向量：唯一那一行就是整行
+            rows_all[i] = 1;
+            break;
+        case ExprViewKind::ColReduceSum:
+        case ExprViewKind::ColReduceMax:
+            rows_all[i] = 1;   // 归约视图：每个输出元素依赖该列的整条行轴
+            break;
+        default:
+            out.reason = "input slot " + std::to_string(i) +
+                         " reads through a position-dependent view (" +
+                         input_domain_detail::view_name(vk) +
+                         "), the address depends on the output row, no tile-local domain";
+            return out;
+        }
+    }
+
+    // 归约指令的扩域（见上方说明）：按寄存器 → 槽的掩码传递，只置"整条轴"标志，
+    // 与视图域取并（覆盖 = 少读）。
+    std::vector<std::uint32_t> slot_mask_of_reg(s.num_regs, 0);
+    for (const ExprInstr& ins : s.instrs)
+    {
+        const ExprOp op = static_cast<ExprOp>(ins.op);
+        if (ins.dst >= s.num_regs)
+        {
+            out.reason = "instruction writes register " + std::to_string(ins.dst) +
+                         ", the spec declares " + std::to_string(s.num_regs);
+            return out;
+        }
+        const std::size_t nops = expr_instr_num_operands(op);
+        const ExprOperand* ops[3] = {&ins.a, &ins.b, &ins.c};
+        std::uint32_t mask = 0;
+        for (std::size_t o = 0; o < nops; ++o)
+        {
+            const ExprOperand& src = *ops[o];
+            switch (static_cast<ExprOperandKind>(src.kind))
+            {
+            case ExprOperandKind::Input:
+                if (src.idx >= slots)
+                {
+                    out.reason = "instruction reads input slot " + std::to_string(src.idx) +
+                                 ", the node has " + std::to_string(slots) + " input slots";
+                    return out;
+                }
+                mask |= 1u << src.idx;
+                break;
+            case ExprOperandKind::Reg:
+            case ExprOperandKind::Fanout:
+                if (src.idx >= s.num_regs)
+                {
+                    out.reason = "instruction reads register " + std::to_string(src.idx) +
+                                 ", the spec declares " + std::to_string(s.num_regs);
+                    return out;
+                }
+                mask |= slot_mask_of_reg[src.idx];
+                break;
+            default:
+                break;   // 常量 / 运行时参数 / 网格下标 / matmul 与 fold 态都不指向输入槽
+            }
+        }
+        slot_mask_of_reg[ins.dst] = mask;
+        if (!expr_op_is_reduce(op)) continue;
+        // ColSum / ColMax 沿行轴归约（读结果要整列），RowSum / RowMax 反之（整行）
+        const bool over_rows = expr_op_reduces_cols(op);
+        for (std::size_t i = 0; i < slots; ++i)
+        {
+            if ((mask & (1u << i)) == 0) continue;
+            if (over_rows) rows_all[i] = 1;
+            else cols_all[i] = 1;
+        }
+    }
+
+    out.domains.reserve(slots);
+    for (std::size_t i = 0; i < slots; ++i)
+    {
+        InputDomainOperand d;
+        d.operand_index = static_cast<int>(i);
+        d.node = n.dep_of_input[i];   // 与 operand_index 同序：dep_of_input 与 views 一一对应
+        d.rect.row_begin = (rows_all[i] != 0) ? 0 : output_tile.row_begin;
+        d.rect.row_end = (rows_all[i] != 0) ? in_rows[i] : output_tile.row_end;
+        d.rect.col_begin = (cols_all[i] != 0) ? 0 : output_tile.col_begin;
+        d.rect.col_end = (cols_all[i] != 0) ? n.cols : output_tile.col_end;
+        out.domains.push_back(d);
+    }
+    out.proven = true;
+    return out;
+}
+
 // ── 资源枚举与静态代价（D04 第二轮前半）──────────────────────────────────
 // 只吃 (图, 动作表)，只数**结构上确定**的量。四条设计线：
 //   · 不猜设备量：工作组大小、共享区、每线程活值、寄存器压力与溢出、并行度、编译
