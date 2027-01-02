@@ -1872,6 +1872,197 @@ namespace input_domain_detail
     return out;
 }
 
+// ── 输出 tile 的所有权分配（D04 第四轮后半）─────────────────────────────────
+// 任务卡：「若某输出需要未结束的其它工作组结果，尝试可证明合法的重新分配所有权或
+// 局部重算，否则切分并加显式依赖。」本函数就是那一句的**判据**：给定图里某个节点 +
+// 该节点输出的一个 tile，逐输入槽回答"这个槽的输入由谁负责"。
+//   · Owned —— 本工作组自己就有它：图外绑定的输入，或生产者只喂本节点且无顺序隐患
+//     ⇒ 生产者并进本工作组；
+//   · Recompute —— 本工作组按需局部重算 producer 的这块。前提 = 该槽的输入域**可证
+//     且有界**（只需生产者网格的一部分，重算才"局部"）；
+//   · ExplicitDependency —— 前两条都不成立 = 任务卡的兜底：切分并加显式依赖。
+// 两条正交前提（全部是结构判据：视图/指令种类、消费者计数、顺序隐患边、有无图外绑定。
+// 不含设备量、层名、文件名、形状常量）：
+//   ① 能否**拥有**：生产者只有本节点一个消费者，且与本节点之间没有 `dst_order_constraints`
+//      的隐患边。隐患边表示"两者的相对执行序对外可观测"，把生产者并进本工作组就改写了
+//      这个序。重算**不读**生产者的写目标存储，所以隐患不否决 Recompute，只否决 Owned。
+//   ② 能否**重算**：`derive_input_domains` 可证的本槽域**不等于**生产者的整个输出网格。
+//      域不可证（matmul 头 / fold 段 / 归约向量输出 / 位置相关视图 / 多输出）时不得默默
+//      降级成 Recompute —— 那等于"没证明也能跑"。
+// 域不可证 ≠ 整份计划不可证：域只约束 in-graph 槽（图外槽与它无关），所以那时照常给出
+// 计划，只是 in-graph 槽落 ExplicitDependency。`proven == true` 的含义是「每个槽都拿到了
+// 裁决」，不是「全都能融合」；`proven == false` 专门留给调用方错误（空图 / 节点越界 /
+// 退化或越界 tile / 槽表与视图不一致），此时 slots 为空、reason 非空。
+// 范围外（显式登记，不得当成已覆盖）：① "生产者是否落入结果集合"——ExprGraph 不携带结果
+// 集合（`node_outputs` 只是占位注册表，`saves_outputs()` 是"全体保留"的总开关，都给不出
+// "哪些节点是声明的结果"），故本函数不拿它当裁决项，也不造恒 false 分支；能证的那一半
+// （生产者写图外持有的目标）只作理由里的披露。② 跨线程 / 跨队列的实际同步原语。
+// ③ 输入存储形状的核对（域只在"视图映射"这一层给出）。
+enum class TileOwnershipVerdict : std::uint8_t
+{
+    Owned,               // 本工作组自己产出 / 自己就有
+    Recompute,           // 本工作组局部重算生产者的一块
+    ExplicitDependency,  // 切分 + 显式跨工作组依赖（兜底）
+};
+
+struct TileOwnership
+{
+    int operand_index = 0;   // 输入槽下标（与 spec.views / dep_of_input 同序）
+    int node = -1;           // 该槽的来源图节点；-1 = 图外绑定
+    TileOwnershipVerdict verdict = TileOwnershipVerdict::Owned;
+    std::string reason;      // 恒非空：连 Owned 也要说清凭什么（理由是用例的断言面）
+};
+
+struct TileOwnershipPlan
+{
+    bool proven = false;
+    std::string reason;                  // proven == false 时非空
+    std::vector<TileOwnership> slots;    // 按 operand_index 升序；proven == false 时为空
+};
+
+namespace tile_ownership_detail
+{
+
+// 生产者是否只喂本节点。同一节点可以经多个槽读同一个生产者（`consumers_of` 会给重复项），
+// 所以判据是"每个消费者都是本节点"，而不是消费者条数 == 1。
+[[nodiscard]] inline bool only_consumer_is(const std::vector<std::vector<int>>& consumers,
+                                          int producer, int node)
+{
+    const std::vector<int>& cs = consumers[static_cast<std::size_t>(producer)];
+    if (cs.empty()) return false;
+    for (const int c : cs)
+        if (c != node) return false;
+    return true;
+}
+
+// 域是否只覆盖生产者网格的一部分。等于整网格 ⇒ 每个 tile 都要重算生产者的全部输出，
+// 那不是"局部"重算，所有权也没被重新分配（只是把同一份工作做了 N 遍）。
+[[nodiscard]] inline bool domain_is_bounded(const InputDomainRect& r,
+                                           const ExprGraphNode& producer) noexcept
+{
+    return !(r.row_begin == 0 && r.row_end == producer.rows && r.col_begin == 0 &&
+             r.col_end == producer.cols);
+}
+
+// 两节点之间是否有顺序隐患边。边只编码"谁必须先执行"，两个方向都算隐患。
+[[nodiscard]] inline bool hazard_between(std::span<const std::pair<int, int>> edges, int a, int b)
+{
+    for (const auto& e : edges)
+        if ((e.first == a && e.second == b) || (e.first == b && e.second == a)) return true;
+    return false;
+}
+
+} // namespace tile_ownership_detail
+
+[[nodiscard]] inline TileOwnershipPlan assign_tile_ownership(const ExprGraph& g, int node,
+                                                            const InputDomainRect& output_tile)
+{
+    TileOwnershipPlan out;
+    if (g.nodes.empty())
+    {
+        out.reason = "graph has no nodes";
+        return out;
+    }
+    if (node < 0 || static_cast<std::size_t>(node) >= g.nodes.size())
+    {
+        out.reason = "node index " + std::to_string(node) + " is outside the graph (" +
+                     std::to_string(g.nodes.size()) + " nodes)";
+        return out;
+    }
+    const ExprGraphNode& n = g.nodes[static_cast<std::size_t>(node)];
+    // 几何前提在本函数自己判一次（不是重复 derive 的工作）：越界 / 退化 tile 是调用方的
+    // 形状错误，不该被 matmul / fold 的结构拒绝抢先报成"域不可证"。derive 的拒绝序里
+    // 结构项排在几何项之前，靠它报错就会把调用方错误说成结构事实。
+    if (output_tile.row_begin >= output_tile.row_end ||
+        output_tile.col_begin >= output_tile.col_end)
+    {
+        out.reason = "output tile is not a non-empty half-open rectangle";
+        return out;
+    }
+    if (output_tile.row_end > n.rows || output_tile.col_end > n.cols)
+    {
+        out.reason = "output tile exceeds the node output grid (" + std::to_string(n.rows) + ", " +
+                     std::to_string(n.cols) + "), a tile plan would read out of bounds";
+        return out;
+    }
+    if (n.spec.views.size() != n.dep_of_input.size())
+    {
+        out.reason = "node input slots do not match the spec views, the input slot table is unbound";
+        return out;
+    }
+    const std::size_t slots = n.dep_of_input.size();
+
+    // 域只取一次（逐槽调用会让理由随调用次数漂移、32 槽就是 32 次重推）。域是"每槽一条"
+    // 的契约：条数对不上就退回"域不可用"，不按 operand_index 猜。
+    const InputDomainDerivation domains = derive_input_domains(g, node, output_tile);
+    const bool domains_usable = domains.proven && domains.domains.size() == slots;
+    const std::vector<std::vector<int>> consumers = reduction_split_detail::consumers_of(g);
+    const std::vector<std::pair<int, int>> hazards = dst_order_constraints(g);
+
+    out.slots.reserve(slots);
+    for (std::size_t i = 0; i < slots; ++i)
+    {
+        TileOwnership slot;
+        slot.operand_index = static_cast<int>(i);
+        slot.node = n.dep_of_input[i];
+        if (slot.node < 0)
+        {
+            slot.verdict = TileOwnershipVerdict::Owned;
+            slot.reason = "外部绑定：槽 " + std::to_string(i) + " 读的是图外输入，本工作组直接拥有";
+            out.slots.push_back(std::move(slot));
+            continue;
+        }
+        const int producer = slot.node;
+        const ExprGraphNode& p = g.nodes[static_cast<std::size_t>(producer)];
+        const bool bounded =
+            domains_usable && tile_ownership_detail::domain_is_bounded(domains.domains[i].rect, p);
+        const bool hazard = tile_ownership_detail::hazard_between(hazards, producer, node);
+        const bool sole_consumer =
+            tile_ownership_detail::only_consumer_is(consumers, producer, node);
+        if (sole_consumer && !hazard)
+        {
+            slot.verdict = TileOwnershipVerdict::Owned;
+            slot.reason = "single consumer: 节点 " + std::to_string(producer) +
+                          " 只喂本节点且无顺序隐患，它的这块由本工作组自己产出";
+            out.slots.push_back(std::move(slot));
+            continue;
+        }
+        if (bounded)
+        {
+            slot.verdict = TileOwnershipVerdict::Recompute;
+            slot.reason =
+                (sole_consumer ? std::string("顺序隐患挡住所有权，但域有界")
+                               : std::string("多消费者 + 域有界")) +
+                "：本工作组局部重算节点 " + std::to_string(producer) +
+                " 的这块 (bounded input domain, local recompute)";
+            out.slots.push_back(std::move(slot));
+            continue;
+        }
+        // 兜底 = 切分 + 显式依赖。理由按固定优先级取"最先挡住所有权的那条结构事实"（隐患
+        // → 域），同一张图因此在任何调用序下都给同一句文本。走到这里而隐患为假时 `bounded`
+        // 必然为假（有界已被上一支接走），故只有域的两种形态：不可证 / 可证但无界。
+        slot.verdict = TileOwnershipVerdict::ExplicitDependency;
+        std::string why;
+        if (hazard)
+            why = "hidden order hazard: nodes " + std::to_string(producer) + " and " +
+                  std::to_string(node) + " are tied by a destination-write order edge";
+        else
+            why = "unbounded input domain: " +
+                  (domains_usable
+                       ? std::string("the derived domain covers the whole producer grid")
+                       : domains.reason);
+        // 披露而非判据（见上方"范围外 ①"）：dst_id != 0 证明生产者的写目标是图外持有的
+        // 既有张量，其结果外部可见。ExprGraph 给不出结果集合，所以它只进理由、不改裁决。
+        if (p.dst_id != 0)
+            why += "; the producer result is externally visible (it writes a storage held "
+                   "outside the graph)";
+        slot.reason = std::move(why);
+        out.slots.push_back(std::move(slot));
+    }
+    out.proven = true;
+    return out;
+}
+
 // ── 资源枚举与静态代价（D04 第二轮前半）──────────────────────────────────
 // 只吃 (图, 动作表)，只数**结构上确定**的量。四条设计线：
 //   · 不猜设备量：工作组大小、共享区、每线程活值、寄存器压力与溢出、并行度、编译
