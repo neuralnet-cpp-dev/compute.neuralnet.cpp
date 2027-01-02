@@ -621,6 +621,298 @@ private:
                         std::max(foot.reduction, foot.seed));
     }
 
+    // ── D02-⑥：位置可分离尾段的判据件（纯结构判据：算子种类 + 形状关系 + 槽角色）──
+    // 三个裁决，语义与"能不能按列切"一一对应：
+    //   Separable = 该节点对每个输出列只读**自己那一列**（可读整列、可读每列同一参数）；
+    //   Coupling  = 跨列耦合（读别的列 / 沿列收缩 / 列号被重排）⇒ 尾段不能跨过它，
+    //               因此尾段起点只能落在它**之后**；
+    //   Reject    = 结构上证不出逐列独立（行取值视图、折叠段、白名单外视图）⇒
+    //               整份结论为假，理由给第一处失败条件。
+    // 默认方向是保守的：白名单之外一律不成对（unlisted op = Coupling、unlisted view =
+    // Reject），宁可缩短尾段，也不把没证明的节点放进"按列分块也等价"的区域。
+    enum class TailVerdict
+    {
+        Separable,
+        Coupling,
+        Reject
+    };
+
+    struct TailVerdictOf
+    {
+        TailVerdict verdict = TailVerdict::Coupling;
+        std::string cause;  // 稳定英文小写名（算子名 / 视图名 / 归约名）；可断言、无数字
+    };
+
+    [[nodiscard]] static constexpr const char* tail_op_name(Op op)
+    {
+        switch (op)
+        {
+        case Op::Eval: return "eval";
+        case Op::Reduce: return "reduce";
+        case Op::Into: return "into";
+        case Op::Clone: return "clone";
+        case Op::Transpose: return "transpose";
+        case Op::Rearrange: return "rearrange";
+        case Op::Gather: return "gather";
+        case Op::Scatter: return "scatter";
+        case Op::View: return "view";
+        case Op::Clear: return "clear";
+        case Op::Zero: return "zero";
+        case Op::Literal: return "literal";
+        case Op::Matmul: return "matmul";
+        case Op::BatchedMatmul: return "batched_matmul";
+        case Op::MatmulBias: return "matmul_with_bias";
+        case Op::Slice: return "slice_rows";
+        case Op::Insert: return "insert_rows";
+        case Op::RowReduce: return "row_reduce";
+        case Op::ColReduce: return "col_reduce";
+        case Op::ColReduceMax: return "col_reduce_max";
+        case Op::GroupedReduce: return "grouped_reduce";
+        case Op::GroupedReduceMax: return "grouped_reduce_max";
+        case Op::AddInplace: return "add_inplace";
+        case Op::ScaleInplace: return "scale_inplace";
+        case Op::Im2col: return "im2col";
+        case Op::Col2im: return "col2im";
+        case Op::ScanPrefix: return "scan_prefix";
+        case Op::ScanSuffix: return "scan_suffix";
+        case Op::OuterCol: return "outer_col";
+        }
+        return "unknown";
+    }
+
+    [[nodiscard]] static constexpr const char* tail_view_name(ExprViewKind kind)
+    {
+        switch (kind)
+        {
+        case ExprViewKind::Linear: return "linear";
+        case ExprViewKind::RotateHalf: return "rotate_half";
+        case ExprViewKind::RowMod: return "row_mod";
+        case ExprViewKind::ColReduceSum: return "col_reduce_sum";
+        case ExprViewKind::ColReduceMax: return "col_reduce_max";
+        case ExprViewKind::RowReduceSum: return "row_reduce_sum";
+        case ExprViewKind::RowReduceMax: return "row_reduce_max";
+        case ExprViewKind::RowBroadcast: return "row_broadcast";
+        case ExprViewKind::ColBroadcast: return "col_broadcast";
+        case ExprViewKind::RowGather: return "row_gather";
+        case ExprViewKind::BatchMod: return "batch_mod";
+        case ExprViewKind::BatchCol: return "batch_col";
+        case ExprViewKind::RowAccess: return "row_access";
+        case ExprViewKind::GroupedReduceSum: return "grouped_reduce_sum";
+        case ExprViewKind::GroupedReduceMax: return "grouped_reduce_max";
+        case ExprViewKind::HeadGroup: return "head_group";
+        case ExprViewKind::Transpose: return "transpose";
+        }
+        return "unknown";
+    }
+
+    [[nodiscard]] static constexpr const char* tail_expr_op_name(ExprOp op)
+    {
+        switch (op)
+        {
+        case ExprOp::RowSum: return "row_sum";
+        case ExprOp::RowMax: return "row_max";
+        case ExprOp::ColSum: return "col_sum";
+        case ExprOp::ColMax: return "col_max";
+        default: break;
+        }
+        return "elementwise";
+    }
+
+    // 视图的逐列可分离性（寻址公式抄自 expr_spec.hpp 的枚举注释，逐种结论见行尾）：
+    //   Linear      data[r*cols + c]                → 列号原样透传（可分离）
+    //   RotateHalf  块内前后半行交换                → 只换行（可分离）
+    //   RowMod      data[(r % param)*cols + c]      → 只换行（可分离）
+    //   RowAccess   data[(offset + r % mod)*cols+c] → 只换行（可分离）
+    //   HeadGroup   恒等索引（param 只是头组比）     → 列号原样（可分离）
+    //   GroupedReduce[Sum|Max]  in[(r*R + t)][c]    → 沿行分组归约、列不变（可分离）
+    //   ColReduce[Sum|Max]      每列一个标量        → 输出列数 = 位置轴、每列独立（可分离）
+    //   RowBroadcast 读 b[r]                        → 每列读同一行参数（可分离）
+    //   ColBroadcast 读 b[c]                        → 读本列的值（可分离）
+    //   BatchMod     读 data[batch % param]         → 只按批次取值，与列号无关（可分离）
+    //   BatchCol     读 data[batch*param + col]     → param == 输出列数时列号被原样保留
+    //                                                （可分离），否则按批偏移指向别的列（拒绝）
+    //   RowReduce[Sum|Max]  dst[r] = Σ_c            → 每个输出元素要读整行（跨列 ⇒ 拒绝）
+    //   RowGather    data[labels[col]*cols + col]   → 列号本身是逐列量，但标签流是另一路
+    //                                                输入、其列域无法从视图证明 ⇒ 拒绝（不猜）
+    //   Transpose    data[col*param + row]          → 位置轴从列搬到存储行：列分块要在
+    //                                                存储行上切（视图本身不携带该事实）⇒ 拒绝
+    // 白名单之外（含未来新增视图）= 默认拒绝：不认识就不许进按列分块的尾段。
+    [[nodiscard]] static TailVerdictOf tail_view_verdict(const ExprView& view, std::size_t cols)
+    {
+        const auto kind = static_cast<ExprViewKind>(view.kind);
+        const std::string name = tail_view_name(kind);
+        switch (kind)
+        {
+        case ExprViewKind::Linear:
+        case ExprViewKind::RotateHalf:
+        case ExprViewKind::RowMod:
+        case ExprViewKind::RowAccess:
+        case ExprViewKind::HeadGroup:
+        case ExprViewKind::GroupedReduceSum:
+        case ExprViewKind::GroupedReduceMax:
+        case ExprViewKind::ColReduceSum:
+        case ExprViewKind::ColReduceMax:
+        case ExprViewKind::RowBroadcast:
+        case ExprViewKind::ColBroadcast:
+        case ExprViewKind::BatchMod:
+            return {TailVerdict::Separable, {}};
+        case ExprViewKind::BatchCol:
+            // param 是"每批列数"：等于输出列数 ⇒ 列号 = batch*cols + col 原样保留。
+            if (view.param == cols) return {TailVerdict::Separable, {}};
+            return {TailVerdict::Reject, "unproven view in the tail: " + name};
+        case ExprViewKind::RowReduceSum:
+        case ExprViewKind::RowReduceMax:
+            return {TailVerdict::Reject, "row-indexed view in the tail: " + name};
+        case ExprViewKind::RowGather:
+        case ExprViewKind::Transpose:
+            return {TailVerdict::Reject, "unproven view in the tail: " + name};
+        }
+        return {TailVerdict::Reject, "unproven view in the tail: " + name};
+    }
+
+    // 矩阵乘的列归属（引擎约定：A 是 (batch*rows_per_batch, cols)，transA 交换其行列角色）：
+    //   C[m,n] = Σ_k A~[m,k] * B~[k,n]
+    // 输出列 n 只读 B 的**一个**存储列（transB=0）或一个存储行（transB=1），所以位置的
+    // 载体必须是 B 上承载 n 的那一维；一旦收缩维 k 等于位置轴，每个输出列都要读全部
+    // 位置（"列方向收缩"）⇒ 跨列耦合。A 恒按 (m,k) 整体读，与 n 无关；但它的收缩维
+    // 等于位置轴时，A 的一行就跨越了全部位置 ⇒ 同样耦合。
+    [[nodiscard]] static TailVerdictOf tail_matmul_verdict(std::size_t a_rows, std::size_t a_cols,
+                                                          std::size_t b_rows, std::size_t b_cols,
+                                                          bool trans_a, bool trans_b,
+                                                          std::size_t axis)
+    {
+        const std::size_t k_a = trans_a ? a_rows : a_cols;
+        const std::size_t k_b = trans_b ? b_cols : b_rows;
+        if (k_a == axis || k_b == axis)
+            return {TailVerdict::Coupling, "matmul contracting the position axis"};
+        // 收缩维不在位置轴上 ⇒ 逐列独立。输出列是不是位置轴由形状判据（尾段形状检查）
+        // 判定，这里不重复裁决。
+        return {TailVerdict::Separable, {}};
+    }
+
+    // 一个表达式节（Eval / Reduce / Into）的可分离性，逐层判据：
+    // ① 归约指令：ColSum/ColMax 沿行累加（每列独立）；RowSum/RowMax 沿列累加 ⇒ 跨列耦合
+    //    （这与 Op::RowReduce 同义：指令级的"沿列归约"就是算子级的行归约）；
+    // ② 视图：走上面的白名单；
+    // ③ matmul 段：走矩阵乘判据；
+    // ④ 写穿多输出（extras）：validate_expr_spec 保证它只出现在**纯逐元素** spec 上
+    //    （无 matmul / 无 fold / 无归约），此时每个输出元素 (r,c) 的函数依赖也只在
+    //    (r,c) ⇒ 含额外输出的整节逐列独立；混了矩阵乘/归约 ⇒ 证不出，拒绝；
+    // ⑤ fold 段：分块状态归约（行标量态/行向量态跨块进位、收缩轴是输入行）⇒ 证不出
+    //    逐列独立，拒绝。
+    [[nodiscard]] TailVerdictOf tail_spec_verdict(const Node& node, std::size_t axis) const
+    {
+        const ExprSpec& spec = node.spec;
+        if (spec.fold.has_value()) return {TailVerdict::Reject, "unproven fold in the tail"};
+        for (const auto& ins : spec.instrs)
+        {
+            const auto op = static_cast<ExprOp>(ins.op);
+            if (op == ExprOp::RowSum || op == ExprOp::RowMax)
+                return {TailVerdict::Coupling, tail_expr_op_name(op)};
+        }
+        for (const auto& view : spec.views)
+        {
+            const TailVerdictOf verdict = tail_view_verdict(view, node.cols);
+            if (verdict.verdict != TailVerdict::Separable) return verdict;
+        }
+        if (spec.matmul.has_value())
+        {
+            const auto a_input = static_cast<std::size_t>(spec.matmul->a_input);
+            const auto b_input = static_cast<std::size_t>(spec.matmul->b_input);
+            if (a_input >= node.reads.size() || b_input >= node.reads.size())
+                return {TailVerdict::Reject, "matmul operand is not a recorded input"};
+            const auto& a = buffers_[node.reads[a_input]].shape;
+            const auto& b = buffers_[node.reads[b_input]].shape;
+            const TailVerdictOf verdict = tail_matmul_verdict(
+                a.rows, a.cols, b.rows, b.cols, spec.matmul->transA != 0, spec.matmul->transB != 0,
+                axis);
+            if (verdict.verdict != TailVerdict::Separable) return verdict;
+        }
+        if (!spec.extras.empty())
+        {
+            // 结构不变式（validate_expr_spec）：extras 仅限纯逐元素 spec。
+            if (spec.matmul.has_value() || expr_spec_reduce_axis(spec) != -1)
+                return {TailVerdict::Reject, "multi-output spec in the tail mixes a reduction"};
+        }
+        return {TailVerdict::Separable, {}};
+    }
+
+    [[nodiscard]] TailVerdictOf tail_node_verdict(const Node& node, std::size_t axis) const
+    {
+        const auto coupling = [](const char* name) -> TailVerdictOf
+        { return {TailVerdict::Coupling, name}; };
+        switch (node.op)
+        {
+        case Op::Eval:
+        case Op::Reduce:
+        case Op::Into:
+            return tail_spec_verdict(node, axis);
+        // 无跨列读取的算子：常量/置零/拷贝、行窗口搬运、逐元素标量缩放、按列归约、
+        // 行分组归约、逐列外积（out[(a,b'),t] = P[a,t]*R[b',t]：只读各自的第 t 列）。
+        case Op::Clone:
+        case Op::Zero:
+        case Op::Clear:
+        case Op::Literal:
+        case Op::Slice:
+        case Op::Insert:
+        case Op::AddInplace:
+        case Op::ScaleInplace:
+        case Op::ColReduce:
+        case Op::ColReduceMax:
+        case Op::GroupedReduce:
+        case Op::GroupedReduceMax:
+        case Op::OuterCol:
+            return {TailVerdict::Separable, {}};
+        case Op::Matmul:
+        case Op::MatmulBias:
+        {
+            if (node.reads.size() < 2) return {TailVerdict::Reject, "matmul node without two operands"};
+            const auto& a = buffers_[node.reads[0]].shape;
+            const auto& b = buffers_[node.reads[1]].shape;
+            const bool trans_a = node.params.size() > 0 && node.params[0] != 0;
+            const bool trans_b = node.params.size() > 1 && node.params[1] != 0;
+            return tail_matmul_verdict(a.rows, a.cols, b.rows, b.cols, trans_a, trans_b, axis);
+        }
+        case Op::BatchedMatmul:
+        {
+            if (node.reads.size() < 2) return {TailVerdict::Reject, "matmul node without two operands"};
+            if (node.params.size() < 3) return {TailVerdict::Reject, "batched matmul without arguments"};
+            const std::size_t batch = node.params[0];
+            const auto& a = buffers_[node.reads[0]].shape;
+            const auto& b = buffers_[node.reads[1]].shape;
+            if (batch == 0 || a.rows % batch || b.rows % batch)
+                return {TailVerdict::Reject, "batched matmul batch does not divide the rows"};
+            // 批维只是行块切分：判据与单矩阵乘同式，行数按每批折算。
+            return tail_matmul_verdict(a.rows / batch, a.cols, b.rows / batch, b.cols,
+                                       node.params[1] != 0, node.params[2] != 0, axis);
+        }
+        // 跨列耦合算子（按引擎语义逐项核过）：
+        //   Transpose    out[r,c] = in[c,r]：一个输出列 = 一整行输入（含全部列）
+        //   Rearrange    3D 重排把 (H*d_k, batch*seq) 折成 (batch*H*d_k, seq)：输出列域的
+        //                长度与来源列号都变了（一个输出列来自多列的同一位置）
+        //   Im2col/Col2im 窗口展开/散射：一个输出列由一段列窗口得到
+        //   ScanPrefix/ScanSuffix  沿位置（列）维护状态矩阵，列间必须串行
+        //   RowReduce    row_reduce_sum：沿列累加成 (rows,1)
+        //   Gather       gather_rows：行收集，但索引流是独立的扁平行域，输出列块仍要整份
+        //                索引张量（列域无法从计划证明对齐）
+        //   Scatter      scatter_add_rows：Gather 的伴随，按索引流写行
+        //   View         reshape 只存在于 primitive region（kernel_ 已拒绝），列域可任意重解释
+        // 其余（含未来新增算子）同样按不成对处理。
+        case Op::Transpose:
+        case Op::Rearrange:
+        case Op::Im2col:
+        case Op::Col2im:
+        case Op::ScanPrefix:
+        case Op::ScanSuffix:
+        case Op::RowReduce:
+        case Op::Gather:
+        case Op::Scatter:
+        case Op::View:
+            return coupling(tail_op_name(node.op));
+        }
+        return coupling(tail_op_name(node.op));
+    }
+
 public:
     // 可证随位置轴缩放的激活行数：logits 的最后一次前向写入节点的操作数里，列数
     // 等于位置轴的那些存储（参数/梯度不算 —— 共享的嵌入或投影权重不随位置增长）。
@@ -773,6 +1065,140 @@ public:
         out.block_reduction_bytes = foot.reduction;
         out.block_seed_bytes = foot.seed;
         out.block_output_bytes = position_block_mul(low, row_bytes);
+        return out;
+    }
+
+    // ── D02-⑥：位置可分离尾段 ─────────────────────────────────────────────
+    // 从 split_ 往前找最早的节点 t*，使 nodes_[t*, split_) 这一段（LM head + 损失 +
+    // 逐 token 反向入口）**完全按列可分离**：每个输出列只读自己那一列（可读整列、可读
+    // 每列同一参数）⇒ 按列分块执行不改变实数结果（铁律 15：实数等价，不求逐位同序）。
+    //
+    // 判据全部是结构判据（算子种类 + 形状关系 + 槽角色），不看层名/文件名/任务身份，
+    // 也不引入任何设备量；识别发生在降低阶段，因此层与损失代码不需要手写折叠结构或
+    // 特判模型名。拒绝不给浮点理由：能不能按列切与数值无关。
+    //
+    // 判据逐条（与实现一一对应）：
+    //   ① kernel_（primitive region）或 split_ == 0 ⇒ 拒绝（没有前后向分界）；
+    //   ② logits 槽不可用 / 列数为 0 ⇒ 拒绝（没有位置轴）；
+    //      另外要求 nonsplit 前向区里存在 logits 的写出者（没有它就没有"头"）；
+    //   ③ 从 split_-1 向前逐节点：跨列耦合算子**止步**（尾段起点不能跨过它）；
+    //   ④ 尾段必须覆盖 logits 的写出者：止步点落在它之前 ⇒ 整段跨过一次跨列耦合 ⇒ 拒绝；
+    //   ⑤ 尾段里输出列数 ≠ 位置轴的值只要被尾段内节点读到 ⇒ 拒绝（不是逐位置量）；
+    //      注意 (1, axis) 的逐位置归约结果（col_reduce_* 的输出）列数 = 位置轴、每列
+    //      独立，是合法尾段成员；
+    //   ⑥ 尾段里对非 Temporary 槽位的就地写入 ⇒ 拒绝（每列块各写一次 = 重复累加）；
+    //   ⑦ 视图/折叠/写穿多输出按 tail_spec_verdict 逐个评审（白名单 + 默认拒绝）。
+    //
+    // 返回值语义：first_node = 尾段起点；axis = 位置轴长度（= logits 列数）；
+    // coupling_before = 起点之前最后一个跨列耦合节点下标 + 1（一路走到第 0 个节点则 0）；
+    // proven == false 时 reason 给第一处失败条件，first_node / coupling_before 恒为 0。
+    // 纯函数、确定性：同一计划两次调用逐字段相等。
+    struct PositionTailSplit
+    {
+        bool proven = false;
+        std::string reason;
+        std::size_t first_node = 0;
+        std::size_t axis = 0;
+        std::size_t coupling_before = 0;
+    };
+
+    [[nodiscard]] PositionTailSplit position_tail_split() const
+    {
+        PositionTailSplit out;
+        if (kernel_)
+        {
+            out.reason = "plan is a primitive region (no forward or backward split)";
+            return out;
+        }
+        if (split_ == 0)
+        {
+            out.reason = "plan has no forward or backward split";
+            return out;
+        }
+        if (split_ > nodes_.size())
+        {
+            out.reason = "plan forward region is longer than the plan";
+            return out;
+        }
+        if (logits_ >= buffers_.size())
+        {
+            out.reason = "plan has no logits slot";
+            return out;
+        }
+        const std::size_t axis = buffers_[logits_].shape.cols;
+        out.axis = axis;
+        if (axis == 0)
+        {
+            out.reason = "logits has no position columns";
+            return out;
+        }
+        std::size_t producer = nodes_.size();
+        for (std::size_t i = 0; i < split_; ++i)
+            if (nodes_[i].output == logits_) producer = i;
+        if (producer == nodes_.size())
+        {
+            out.reason = "logits has no producer in the forward region";
+            return out;
+        }
+
+        // 相位一：从 split_-1 向前逐节点。跨列耦合 = 止步；证不出 = 立即拒绝。
+        std::size_t start = 0;
+        std::size_t stopping = 0;  // 止步节点下标 + 1；0 = 一路走到第 0 个节点
+        std::string cause;
+        for (std::size_t i = split_; i-- > 0;)
+        {
+            const TailVerdictOf verdict = tail_node_verdict(nodes_[i], axis);
+            if (verdict.verdict == TailVerdict::Reject)
+            {
+                out.reason = verdict.cause;
+                return out;
+            }
+            if (verdict.verdict == TailVerdict::Coupling)
+            {
+                start = i + 1;
+                stopping = i + 1;
+                cause = verdict.cause;
+                break;
+            }
+        }
+        if (producer < start)
+        {
+            // 尾段必须在头之后就开始，否则这段"可分离"区域里没有 LM head，
+            // 按列分块也就没有意义；而跨过耦合节点是判据 ③ 禁止的。
+            out.reason = "cross-column op in the candidate tail: " + cause;
+            return out;
+        }
+
+        // 相位二：只在已确定的尾段上做形状与槽角色判据。
+        std::vector<bool> read_in_tail(buffers_.size(), false);
+        for (std::size_t i = start; i < split_; ++i)
+            for (auto slot : nodes_[i].reads)
+                if (slot < read_in_tail.size()) read_in_tail[slot] = true;
+        for (std::size_t i = start; i < split_; ++i)
+        {
+            const Node& node = nodes_[i];
+            if (node.output >= buffers_.size())
+            {
+                out.reason = "tail node writes an unrecorded slot";
+                return out;
+            }
+            const auto& buffer = buffers_[node.output];
+            if (writes_in_place(node.op) && buffer.role != Role::Temporary)
+            {
+                out.reason = "in-place write to a non-temporary value in the tail";
+                return out;
+            }
+            if (buffer.shape.cols != axis && read_in_tail[node.output])
+            {
+                out.reason = "non-position value read in the tail: node " + std::to_string(i) + " (" +
+                             std::to_string(buffer.shape.rows) + "x" +
+                             std::to_string(buffer.shape.cols) + ")";
+                return out;
+            }
+        }
+        out.proven = true;
+        out.first_node = start;
+        out.coupling_before = stopping;
         return out;
     }
 };
