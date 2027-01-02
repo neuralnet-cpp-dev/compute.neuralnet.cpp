@@ -1791,7 +1791,13 @@ struct FusedKernelPlan
 // P11：不再逐节点 `expr_spec_key`（那会每 step 每节点堆分配一个 16 位 hex 串）；
 // 节点结构哈希在录制期（add_node）算好存进 ExprGraphNode，这里是纯数值混合。
 // dst 分组簿记用 thread_local 容器 clear 复用（稳态零分配）。
-[[nodiscard]] inline std::uint64_t graph_cache_key(const ExprGraph& g)
+// D04/E5：`selected_cuts` = 本帧**实际选中**的切点集。切分是计划的一部分（决定划分
+// 与内存布局），因此它必须进键——否则换切分后命中会沿用上一版的划分，与"每次换
+// 切分重做 D01"直接冲突。**空集一个字都不混** ⇒ 旧键逐字节不变（默认路径没有切点
+// 选择器，恒传空集）。非空集先排序去重再混：切点的到达顺序（枚举序/拼接序）不是
+// 身份，同一集合换个到达顺序不得分裂计划缓存。
+[[nodiscard]] inline std::uint64_t graph_cache_key(const ExprGraph& g,
+                                                   std::span<const DispatchCut> selected_cuts = {})
 {
     constexpr std::uint64_t kFnvOffset = 14695981039346656037ull;
     constexpr std::uint64_t kFnvPrime = 1099511628211ull;
@@ -1846,6 +1852,22 @@ struct FusedKernelPlan
         mix_u64(static_cast<std::uint64_t>(n.dep_of_input.size()));
         for (const int d : n.dep_of_input)
             mix_u64(static_cast<std::uint64_t>(d));
+    }
+    // E5：切点集排在节点混流**之后** —— 空集这条路径一个字节都不动，已有键全部保持原值。
+    if (!selected_cuts.empty())
+    {
+        // thread_local 复用：接入选择器后这是每图每步的路径，稳态不再分配。
+        static thread_local std::vector<DispatchCut> canon;
+        canon.assign(selected_cuts.begin(), selected_cuts.end());
+        std::sort(canon.begin(), canon.end());
+        canon.erase(std::unique(canon.begin(), canon.end()), canon.end());
+        // 标签 + 条数：与"空集（上面直接跳过、不混任何东西）"区分开，且条数不同必不同。
+        mix_u64(0x4355545300000000ull | static_cast<std::uint64_t>(canon.size()));
+        for (const DispatchCut& c : canon)
+        {
+            mix_u64(static_cast<std::uint64_t>(static_cast<std::uint32_t>(c.producer)));
+            mix_u64(static_cast<std::uint64_t>(static_cast<std::uint32_t>(c.consumer)));
+        }
     }
     return h;
 }
