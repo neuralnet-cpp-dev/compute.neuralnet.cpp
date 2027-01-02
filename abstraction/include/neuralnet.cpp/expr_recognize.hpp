@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-// ── 归约链识别：把"普通 dsl 表达式写的稳定 logsumexp"认出来 ──────────────────
+// ── 归约链识别：把"普通 dsl 表达式写的稳定归约"认出来 ────────────────────────
 //
 // 目的（42 号 D03）：在线（单趟）归约形式必须是**从用户写的普通表达式自动得出**
 // 的降低产物，不能按形状/层名/文件名建表。本头只做"识别 + 降低到通用 FoldSpec"
-// 这一件事：
-//   chain[0]  m = max_axis(x)
-//   chain[1]  s = sum_axis(exp(x − broadcast(m)))
-//   chain[2]  lse = m + log(s)
-// 识别判据全部来自**原语级代数律**：三条 spec 的归约种类必须同轴、中间那条必须
-// 是"指数 / 平移 / 求和"的组合、最后一条必须是 log 再相加。不看任何名字与尺寸。
+// 这一件事。认的代数只有一条：
+//   m = max_axis(x)，s = sum_axis(exp(x − m))
+// 它的**收尾**有三种消费方式，对应三种打包（判据全在 match_stable_lse）：
+//   · 完整 lse     ：lse = m + log(s)     三条 spec，收尾 = log 再相加；
+//   · 分母形态     ：log(s)               三条 spec，收尾 = 单个 log（交叉熵）；
+//   · softmax 分母 ：s 本身，没有外层 Log  两条 spec（max 是独立节点）或一条 spec
+//                                         （max 在表达式内部——注意力 masked
+//                                         softmax 的分母就是这一种）。
+// 识别判据全部来自**原语级代数律**：归约种类必须同轴、中间那条必须是"指数 / 平移 /
+// 求和"的组合、收尾按上面三种形态认；无外层 Log 的那一支（两种打包）还要求值恰好
+// 等于 Σ_axis exp(x − max_axis(x))——降低目标 fold 算的就是它。不看任何名字与尺寸。
 //
 // 注意两件事：
 //   · K（归约长度）是运行期量、不进结构 key，所以识别入口要求调用方传入 K；
@@ -40,11 +45,13 @@ enum class ReduceAxis : std::uint8_t
 struct StableLseMatch
 {
     ReduceAxis axis = ReduceAxis::Rows;
-    // 被合并的 spec 条数（固定 3）。
+    // 被合并的 spec 条数：3 = log 收尾的链（完整 lse / 分母形态）；2 = 外部 max 节点
+    // 加裸分母；1 = max 与求和同处一条 spec（膜内形态，注意力 softmax 分母就是它）。
     std::size_t merged_specs = 3;
-    // 收尾形态：true = `m + log(s)`（完整 lse）；false = 只有 `log(s)`（分母形态，
-    // 最大值由别的消费者单独持有——交叉熵就是这一种：它还要用 `x − m` 算 shifted）。
-    // 两种形态都从同一条"同轴 max → 移位指数求和"链得出，差别只在最后一步。
+    // 收尾形态：true = `m + log(s)`（完整 lse）；false = 收尾不含 max 偏置，但有两种
+    // 消费方式：只有 `log(s)`（交叉熵——最大值另有消费者），或收尾就是 Σexp(x−m)
+    // 本身（softmax 分母，没有外层 Log）。三种都从同一条"同轴 max → 移位指数求和"
+    // 链得出，差别只在最后一步。
     bool adds_max_bias = true;
 };
 
@@ -74,20 +81,115 @@ namespace detail
         if (static_cast<ExprOp>(i.op) == op) ++n;
     return n;
 }
+// ── 移位指数求和：三种打包共用的判据口径 ──────────────────────────────────
+// "移位指数求和" = 恰一个 Exp、至少一条 Sub、恰一个同轴归约求和。返回那条求和
+// 指令的归约轴；不满足就 nullopt。**视图个数不在这里判**（max 在 spec 内是 1 个、
+// 外部 max 是 2 个），由调用方按打包给出。
+[[nodiscard]] inline std::optional<ReduceAxis> shifted_exp_sum_axis(const ExprSpec& s) noexcept
+{
+    if (count_op(s, ExprOp::Exp) != 1) return std::nullopt;
+    if (!has_op(s, ExprOp::Sub)) return std::nullopt;
+    const std::size_t rows_sum = count_op(s, ExprOp::RowSum);
+    const std::size_t cols_sum = count_op(s, ExprOp::ColSum);
+    if (rows_sum + cols_sum != 1) return std::nullopt;
+    return rows_sum == 1 ? ReduceAxis::Rows : ReduceAxis::Cols;
+}
+
+// 操作数里的寄存器/归约下标指向"指令的 dst"，不假设 dst == 指令下标。
+[[nodiscard]] inline const ExprInstr* instr_of_dst(const ExprSpec& s, std::uint8_t dst) noexcept
+{
+    for (const ExprInstr& i : s.instrs)
+        if (i.dst == dst) return &i;
+    return nullptr;
+}
+
+// 值判据（无外层 Log 的两支专用）：spec 的值必须恰好是
+//   Σ_axis exp(x − max_axis(x))，x = 输入 0。
+// 降低出的 fold body 算的就是这个式子（expr_fold.hpp 的 make_fold_softmax_denom），
+// 判据松一环就会让降低静默算错值，所以逐环验到叶子：末指令 = 那条同轴求和 →
+// 它的源是唯一的 Exp → Exp 的源是 Sub → Sub 的两侧是"输入 0"与"同轴 max"。
+[[nodiscard]] inline bool is_normalized_exp_sum(const ExprSpec& s, ReduceAxis axis) noexcept
+{
+    if (s.instrs.empty()) return false;
+    // 输出 = 末指令 dst ⇒ 求和就是整条 spec 的值（后面没有别的消费者改写它）。
+    const ExprInstr& tail = s.instrs.back();
+    if (!is_sum_of(static_cast<ExprOp>(tail.op), axis)) return false;
+    if (tail.a.kind != static_cast<std::uint8_t>(ExprOperandKind::Reg)) return false;
+    const ExprInstr* exp_of = instr_of_dst(s, tail.a.idx);
+    if (exp_of == nullptr || static_cast<ExprOp>(exp_of->op) != ExprOp::Exp) return false;
+    if (exp_of->a.kind != static_cast<std::uint8_t>(ExprOperandKind::Reg)) return false;
+    const ExprInstr* sub = instr_of_dst(s, exp_of->a.idx);
+    if (sub == nullptr || static_cast<ExprOp>(sub->op) != ExprOp::Sub) return false;
+    // 被平移的量必须是 fold 要读的那张输入（输入 0）。
+    if (sub->a.kind != static_cast<std::uint8_t>(ExprOperandKind::Input) || sub->a.idx != 0)
+        return false;
+    if (sub->b.kind == static_cast<std::uint8_t>(ExprOperandKind::Reduce))
+    {
+        // max 在 spec 内：同一条 spec 里同轴的归约指令，且 max 看的就是输入 0。
+        const ExprInstr* mx = instr_of_dst(s, sub->b.idx);
+        if (mx == nullptr || !is_max_of(static_cast<ExprOp>(mx->op), axis)) return false;
+        return mx->a.kind == static_cast<std::uint8_t>(ExprOperandKind::Input) && mx->a.idx == 0;
+    }
+    // 外部 max：由独立节点按广播视图送进输入槽 1（视图方向与拓扑由调用方校验）。
+    return sub->b.kind == static_cast<std::uint8_t>(ExprOperandKind::Input) && sub->b.idx == 1 &&
+           s.views.size() == 2;
+}
 } // namespace detail
 
 // ── 结构匹配 ──────────────────────────────────────────────────────────────
 // 只做保守匹配：任何一条不满足就返回 nullopt（宁可不识别，也不误合并）。
+//
+// 三种打包共用这一套判据（chain 的条数 = "max 与求和摆在哪"，`merged_specs` 如实
+// 回报条数）：
+//   · 3 条 = [max, 移位指数求和, 收尾]：收尾是 log 段（完整 lse / 交叉熵分母）；
+//   · 2 条 = [max, 移位指数求和]：收尾就是求和本身 —— softmax 分母，无外层 Log；
+//   · 1 条 = [自身含同轴 max 归约的移位指数求和]：同上，max 在同一条 spec 内。
+// 后两支的值都必须是 Σ_axis exp(x − max_axis(x))，故走 detail::is_normalized_exp_sum
+// 的加密判据（降低目标 make_fold_softmax_denom 算的就是它）。前一支（log 收尾）的
+// 判据保持原样——新增分支不得改变既有链的识别结果。
 [[nodiscard]] inline std::optional<StableLseMatch> match_stable_lse(std::span<const ExprSpec> chain)
 {
-    if (chain.size() != 3) return std::nullopt;
+    if (chain.empty() || chain.size() > 3) return std::nullopt;
+    // 折叠段本身不参与识别（已经是降低产物，不做二次降低）。
+    for (const ExprSpec& s : chain)
+        if (s.fold || !s.extras.empty()) return std::nullopt;
+
+    // ── 新收尾分支：没有外层 Log 的 exp 归一化求和（softmax 分母）──────────
+    if (chain.size() == 1)
+    {
+        const ExprSpec& denom = chain[0];
+        if (denom.views.size() != 1 || denom.matmul) return std::nullopt;
+        const auto axis = detail::shifted_exp_sum_axis(denom);
+        if (!axis || !detail::is_normalized_exp_sum(denom, *axis)) return std::nullopt;
+        return StableLseMatch{.axis = *axis, .merged_specs = 1, .adds_max_bias = false};
+    }
+    if (chain.size() == 2)
+    {
+        const ExprSpec& head_spec = chain[0];
+        const ExprSpec& sum_spec = chain[1];
+        if (head_spec.instrs.size() != 1 || head_spec.views.size() != 1 || head_spec.matmul)
+            return std::nullopt;
+        const auto head_op = static_cast<ExprOp>(head_spec.instrs.front().op);
+        ReduceAxis axis;
+        if (head_op == ExprOp::RowMax) axis = ReduceAxis::Rows;
+        else if (head_op == ExprOp::ColMax) axis = ReduceAxis::Cols;
+        else return std::nullopt;
+        if (sum_spec.views.size() != 2) return std::nullopt;
+        const auto sum_axis = detail::shifted_exp_sum_axis(sum_spec);
+        if (!sum_axis || *sum_axis != axis) return std::nullopt;
+        if (!detail::is_normalized_exp_sum(sum_spec, axis)) return std::nullopt;
+        // 外部 max 经广播视图送进第二槽：方向必须与归约轴一致。
+        const auto vk = static_cast<ExprViewKind>(sum_spec.views[1].kind);
+        if (axis == ReduceAxis::Rows ? vk != ExprViewKind::RowBroadcast
+                                     : vk != ExprViewKind::ColBroadcast)
+            return std::nullopt;
+        return StableLseMatch{.axis = axis, .merged_specs = 2, .adds_max_bias = false};
+    }
+
+    // ── 既有三条链：收尾是 log 段 ────────────────────────────────────────
     const ExprSpec& max_spec = chain[0];
     const ExprSpec& shift_spec = chain[1];
     const ExprSpec& final_spec = chain[2];
-
-    // 折叠段本身不参与识别（已经是降低产物，不做二次降低）。
-    for (const ExprSpec* s : {&max_spec, &shift_spec, &final_spec})
-        if (s->fold || !s->extras.empty()) return std::nullopt;
 
     // [0] 纯 max 归约：一条指令、一个输入。
     if (max_spec.instrs.size() != 1 || max_spec.views.size() != 1) return std::nullopt;
@@ -100,13 +202,8 @@ namespace detail
     // [1] 移位指数求和：必须有且只有一个同轴归约、一个 exp、一个 sub，输入两个
     //     （原张量 + 已广播的 max）。
     if (shift_spec.views.size() != 2) return std::nullopt;
-    if (detail::count_op(shift_spec, ExprOp::Exp) != 1) return std::nullopt;
-    if (!detail::has_op(shift_spec, ExprOp::Sub)) return std::nullopt;
-    const std::size_t sums = detail::count_op(shift_spec, ExprOp::RowSum) +
-                             detail::count_op(shift_spec, ExprOp::ColSum);
-    if (sums != 1) return std::nullopt;
-    const auto sum_op = detail::has_op(shift_spec, ExprOp::RowSum) ? ExprOp::RowSum : ExprOp::ColSum;
-    if (!detail::is_sum_of(sum_op, axis)) return std::nullopt;
+    const auto sum_axis = detail::shifted_exp_sum_axis(shift_spec);
+    if (!sum_axis || *sum_axis != axis) return std::nullopt;
 
     // [2] 收尾两种合法形态：
     //   · `m + log(s)`（两个输入，Log 后 Add）——完整 lse；
@@ -137,8 +234,10 @@ namespace detail
 {
     const auto match = match_stable_lse(chain);
     if (!match || k == 0) return std::nullopt;
-    // 分母形态只降低到 l = Σexp(x−m)（`make_fold_softmax_denom`），log 由调用方按
-    // 逐元素尾链补上——这样上层的 `m` 与 `x − m` 消费者都不用改。
+    // 无 max 偏置的两支（`log(s)` 与裸分母）都只降低到 l = Σexp(x−m)
+    //（`make_fold_softmax_denom`）——**同一个构造**，差别只在下游怎么消费它：
+    // log 尾链由调用方补，裸分母则被下游（如 softmax 的除法）直接读，这样上层的
+    // `m` 与 `x − m` 消费者都不用改。
     if (!match->adds_max_bias)
     {
         // 分母形态：body/finalize 与视图无关（只引用 input(0)），列方向只换寻址视图。
@@ -150,10 +249,18 @@ namespace detail
     return make_fold_logsumexp(k, trans(col_stride));
 }
 
-// ── 图级识别：在录制出来的节点表里找出 lse 链（D03 图重写的前置）───────────
-// 只读：不改节点、不改依赖，返回三元组下标与归约长度 K（K 从链首的外部输入
+// ── 图级识别：在录制出来的节点表里找出归约链（D03 图重写的前置）───────────────
+// 只读：不改节点、不改依赖，返回链的节点下标与归约长度 K（K 从链首的外部输入
 // 张量形状取，因为归约长度是运行期量、不在 spec 里）。重写（替换节点、改下游
 // 引用）由融合阶段单独做，本函数不参与。
+//
+// 同一个代数的三种打包都在这里被发现——判据全在 match_stable_lse，本函数只负责
+// 认出"这是哪一种摆放"：
+//   · 3 节点：max → 移位指数求和 → log 收尾（完整 lse / 交叉熵的分母形态）；
+//   · 2 节点：max → 裸分母（收尾就是求和，没有外层 Log）；
+//   · 1 节点：裸分母且 max 在同一条 spec 内（注意力 masked softmax 分母的形态）。
+// 后两种让 max_node 的语义退化：2 节点时它是独立节点、sum_node 与 lse_node 同为
+// 那个求和节点；1 节点时三者下标相同（根本没有独立的 max 节点）。
 struct LseChainNodes
 {
     std::size_t max_node = 0;
@@ -163,54 +270,132 @@ struct LseChainNodes
     std::uint32_t k = 0;
 };
 
+namespace detail
+{
+// K = 被归约轴的长度。归约长度是运行期量（spec 里只有视图参数），只从节点携带
+// 的外部输入张量取；取不到就记 0（重写阶段按"K 不可得"跳过，不猜尺寸）。
+// 归约长度 = 被归约的那条轴的长度，与 fold 的输入布局恰好相反：
+//   Rows（row_reduce：每行独立，存储 (rows, K)）→ K = 列数；
+//   Cols（col_reduce：每列独立，存储 (K, cols)）→ K = 行数。
+[[nodiscard]] inline std::uint32_t first_input_extent(const ExprGraphNode& n,
+                                                      ReduceAxis axis) noexcept
+{
+    if (n.input_tensors.empty() || !n.input_tensors.front().valid()) return 0;
+    const Tensor& src = n.input_tensors.front();
+    const std::size_t extent = axis == ReduceAxis::Rows ? src.cols() : src.rows();
+    return static_cast<std::uint32_t>(extent);
+}
+
+// 打包①：三条链、收尾是 log 段（既有形态，判据与报告口径逐字不变）。
+[[nodiscard]] inline std::optional<LseChainNodes>
+log_chain_at(const std::vector<ExprGraphNode>& nodes, std::size_t lse)
+{
+    const ExprGraphNode& final_node = nodes[lse];
+    // 收尾两种合法形态都要定位到：完整 lse（`m + log(s)`，两个输入）与分母
+    // 形态（`log(s)`，一个输入，max 只被 sum 读）。只认前者会让分母形态的链
+    // 永远拿不到重写机会——稀疏 CE 用的正是后者。
+    int max_idx = -1;
+    int sum_idx = -1;
+    if (final_node.dep_of_input.size() == 2 && final_node.spec.views.size() == 2)
+    {
+        max_idx = final_node.dep_of_input[0];
+        sum_idx = final_node.dep_of_input[1];
+    }
+    else if (final_node.dep_of_input.size() == 1 && final_node.spec.views.size() == 1)
+    {
+        sum_idx = final_node.dep_of_input[0];
+    }
+    else return std::nullopt;
+    if (sum_idx < 0 || static_cast<std::size_t>(sum_idx) >= nodes.size()) return std::nullopt;
+    const ExprGraphNode& sum_node = nodes[static_cast<std::size_t>(sum_idx)];
+    if (sum_node.dep_of_input.size() != 2) return std::nullopt;
+    if (max_idx < 0) max_idx = sum_node.dep_of_input[1]; // 分母形态：max 从 sum 的第二入边取
+    else if (sum_node.dep_of_input[1] != max_idx) return std::nullopt;
+    if (max_idx < 0 || static_cast<std::size_t>(max_idx) >= nodes.size()) return std::nullopt;
+    const ExprSpec chain[3] = {nodes[static_cast<std::size_t>(max_idx)].spec, sum_node.spec,
+                               final_node.spec};
+    const auto match = match_stable_lse(chain);
+    if (!match) return std::nullopt;
+    return LseChainNodes{
+        .max_node = static_cast<std::size_t>(max_idx),
+        .sum_node = static_cast<std::size_t>(sum_idx),
+        .lse_node = lse,
+        .axis = match->axis,
+        .k = first_input_extent(nodes[static_cast<std::size_t>(max_idx)], match->axis)};
+}
+
+// 打包②：两条链、收尾就是求和（max 是独立节点，spec 里没有外层 Log）。
+[[nodiscard]] inline std::optional<LseChainNodes>
+bare_sum_chain_at(const std::vector<ExprGraphNode>& nodes, std::size_t sum)
+{
+    const ExprGraphNode& sum_node = nodes[sum];
+    if (sum_node.dep_of_input.size() != 2 || sum_node.spec.views.size() != 2) return std::nullopt;
+    const int max_idx = sum_node.dep_of_input[1];
+    if (max_idx < 0 || static_cast<std::size_t>(max_idx) >= nodes.size()) return std::nullopt;
+    const ExprSpec chain[2] = {nodes[static_cast<std::size_t>(max_idx)].spec, sum_node.spec};
+    const auto match = match_stable_lse(chain);
+    if (!match) return std::nullopt;
+    return LseChainNodes{
+        .max_node = static_cast<std::size_t>(max_idx),
+        .sum_node = sum,
+        .lse_node = sum,
+        .axis = match->axis,
+        .k = first_input_extent(nodes[static_cast<std::size_t>(max_idx)], match->axis)};
+}
+
+// 打包③：一条链、max 与求和同处一条 spec（没有独立的 max 节点）。
+[[nodiscard]] inline std::optional<LseChainNodes>
+in_spec_denom_at(const std::vector<ExprGraphNode>& nodes, std::size_t at)
+{
+    const ExprSpec chain[1] = {nodes[at].spec};
+    const auto match = match_stable_lse(chain);
+    if (!match) return std::nullopt;
+    return LseChainNodes{.max_node = at,
+                         .sum_node = at,
+                         .lse_node = at,
+                         .axis = match->axis,
+                         .k = first_input_extent(nodes[at], match->axis)};
+}
+} // namespace detail
+
 [[nodiscard]] inline std::vector<LseChainNodes>
 find_lse_chains(const std::vector<ExprGraphNode>& nodes)
 {
-    std::vector<LseChainNodes> out;
-    for (std::size_t lse = 0; lse < nodes.size(); ++lse)
+    std::vector<LseChainNodes> found;
+    for (std::size_t i = 0; i < nodes.size(); ++i)
     {
-        const ExprGraphNode& final_node = nodes[lse];
-        // 收尾两种合法形态都要定位到：完整 lse（`m + log(s)`，两个输入）与分母
-        // 形态（`log(s)`，一个输入，max 只被 sum 读）。只认前者会让分母形态的链
-        // 永远拿不到重写机会——稀疏 CE 用的正是后者。
-        int max_idx = -1;
-        int sum_idx = -1;
-        if (final_node.dep_of_input.size() == 2 && final_node.spec.views.size() == 2)
+        // log 收尾优先：既有判据与报告顺序不变（分母形态也必须走这条）。
+        if (auto c = detail::log_chain_at(nodes, i))
         {
-            max_idx = final_node.dep_of_input[0];
-            sum_idx = final_node.dep_of_input[1];
+            found.push_back(*c);
+            continue;
         }
-        else if (final_node.dep_of_input.size() == 1 && final_node.spec.views.size() == 1)
+        if (auto c = detail::bare_sum_chain_at(nodes, i))
         {
-            sum_idx = final_node.dep_of_input[0];
+            found.push_back(*c);
+            continue;
         }
-        else continue;
-        if (sum_idx < 0 || static_cast<std::size_t>(sum_idx) >= nodes.size()) continue;
-        const ExprGraphNode& sum_node = nodes[static_cast<std::size_t>(sum_idx)];
-        if (sum_node.dep_of_input.size() != 2) continue;
-        if (max_idx < 0) max_idx = sum_node.dep_of_input[1]; // 分母形态：max 从 sum 的第二入边取
-        else if (sum_node.dep_of_input[1] != max_idx) continue;
-        if (max_idx < 0 || static_cast<std::size_t>(max_idx) >= nodes.size()) continue;
-        const ExprGraphNode& max_node = nodes[static_cast<std::size_t>(max_idx)];
-        const ExprSpec chain[3] = {max_node.spec, sum_node.spec, final_node.spec};
-        const auto match = match_stable_lse(chain);
-        if (!match) continue;
-        // K 从链首的输入张量取：归约长度是运行期量，spec 里只有视图参数。
-        // 归约长度 = 被归约的那条轴的长度，与 fold 的输入布局恰好相反：
-        //   Rows（row_reduce：每行独立，存储 (rows, K)）→ K = 列数；
-        //   Cols（col_reduce：每列独立，存储 (K, cols)）→ K = 行数。
-        std::uint32_t k = 0;
-        if (!max_node.input_tensors.empty() && max_node.input_tensors.front().valid())
+        if (auto c = detail::in_spec_denom_at(nodes, i)) found.push_back(*c);
+    }
+    // 同一个求和节点可能被两种打包同时命中：它既是 log 链的中间值，自己又是一条
+    // 裸分母链。log 链覆盖的节点更多（还吃掉收尾与 max），所以保留它、丢掉与它
+    // 共享节点的裸分母链——否则同一个节点被两条链认领，重写只能采纳其中一条，
+    // 另一条会记成"结构重叠"跳过（假跳过，把真跳过淹掉）。
+    std::vector<std::uint8_t> covered(nodes.size(), 0);
+    for (const LseChainNodes& c : found)
+        if (c.lse_node != c.sum_node) // log 收尾：三条链
+            covered[c.max_node] = covered[c.sum_node] = covered[c.lse_node] = 1;
+    std::vector<LseChainNodes> out;
+    out.reserve(found.size());
+    for (const LseChainNodes& c : found)
+    {
+        if (c.lse_node == c.sum_node)
         {
-            const Tensor& src = max_node.input_tensors.front();
-            const std::size_t extent = match->axis == ReduceAxis::Rows ? src.cols() : src.rows();
-            k = static_cast<std::uint32_t>(extent);
+            // 与已保留的链共用节点 ⇒ 丢弃（次序 = 节点下标序，先到先得）。
+            if (covered[c.max_node] != 0 || covered[c.sum_node] != 0) continue;
+            covered[c.max_node] = covered[c.sum_node] = 1;
         }
-        out.push_back(LseChainNodes{.max_node = static_cast<std::size_t>(max_idx),
-                                    .sum_node = static_cast<std::size_t>(sum_idx),
-                                    .lse_node = lse,
-                                    .axis = match->axis,
-                                    .k = k});
+        out.push_back(c);
     }
     return out;
 }
@@ -284,8 +469,14 @@ struct LseRewritePlan
             ++rep.skipped_unsupported;
             continue;
         }
-        const ExprSpec chain[3] = {g.nodes[c.max_node].spec, g.nodes[c.sum_node].spec,
-                                   g.nodes[c.lse_node].spec};
+        // 链的条数由打包决定：max 在 spec 内 ⇒ 1 条；独立 max 节点 ⇒ 裸分母 2 条、
+        // log 收尾 3 条。三种打包都走同一个 match_stable_lse（判据与 fold 构造同源）。
+        const ExprSpec chain_buf[3] = {g.nodes[c.max_node].spec, g.nodes[c.sum_node].spec,
+                                       g.nodes[c.lse_node].spec};
+        std::size_t chain_len = 3;
+        if (c.max_node == c.sum_node) chain_len = 1;      // 膜内 max：只有一条 spec
+        else if (c.lse_node == c.sum_node) chain_len = 2; // 裸分母：收尾就是求和
+        const std::span<const ExprSpec> chain(chain_buf, chain_len);
         const auto match = match_stable_lse(chain);
         if (!match)
         {
@@ -302,10 +493,19 @@ struct LseRewritePlan
             ++rep.skipped_unknown_k;
             continue;
         }
-        // 链首的 m 只允许被链读：完整 lse 形态是 sum + final 两条边，分母形态
-        // 只有 sum 一条；多一条即外部消费者。
-        const std::size_t need_max = match->adds_max_bias ? 2u : 1u;
-        if (consumers[c.max_node] != need_max || consumers[c.sum_node] != 1u)
+        // 中间值消费者判据：链首的 m 只允许被链读（完整 lse 形态是 sum + final 两条
+        // 边，其余形态只有 sum 一条）；log 收尾时 s 只允许被收尾读。裸分母的 s 就是
+        // 链的输出（锚点自身，下游照常读），膜内 max 没有独立的中间节点。
+        if (c.max_node != c.sum_node)
+        {
+            const std::size_t need_max = match->adds_max_bias ? 2u : 1u;
+            if (consumers[c.max_node] != need_max)
+            {
+                ++rep.skipped_external_consumer;
+                continue;
+            }
+        }
+        if (chain_len == 3 && consumers[c.sum_node] != 1u)
         {
             ++rep.skipped_external_consumer;
             continue;
@@ -323,7 +523,8 @@ struct LseRewritePlan
         plan.max_node = c.max_node;
         plan.sum_node = c.sum_node;
         // 完整 lse 形态：折叠直接给出 final 的值 ⇒ 保留 final 的下标与 tag；
-        // 分母形态：折叠给出的是 s 的值 ⇒ 保留 sum 的下标与 tag，log 尾链照旧。
+        // 其余两种收尾（log(s) / 裸分母）：折叠给出的是 s 的值 ⇒ 保留 sum 的下标与
+        // tag（log 尾链或下游消费者照旧读它）。
         plan.anchor = match->adds_max_bias ? c.lse_node : c.sum_node;
         plan.drop_sum = match->adds_max_bias;
         plan.spec = std::move(*lowered);
@@ -333,10 +534,11 @@ struct LseRewritePlan
     if (plans.empty()) return rep;
 
     std::vector<std::uint8_t> drop(g.nodes.size(), 0);
-    std::vector<const detail::LseRewritePlan*> anchor_of(g.nodes.size(), nullptr);
-    for (const auto& p : plans)
+    std::vector<detail::LseRewritePlan*> anchor_of(g.nodes.size(), nullptr);
+    for (auto& p : plans)
     {
-        drop[p.max_node] = 1;
+        // 膜内 max 形态：max 与锚点是同一个节点（既不能删，也没有中间节点可删）。
+        if (p.max_node != p.anchor) drop[p.max_node] = 1;
         if (p.drop_sum) drop[p.sum_node] = 1;
         anchor_of[p.anchor] = &p;
     }
