@@ -955,14 +955,31 @@ public:
         return true;
     }
 
+    // A reduction may join a local region only when its result lands in storage
+    // nothing has written yet: the in-place entry is the one that refuses to run
+    // inside a recording window, and a slot written earlier in the same plan makes
+    // the replay take that path.
+    [[nodiscard]] bool reduce_lands_in_fresh_storage_(std::size_t index) const
+    {
+        const Slot slot = plan_.nodes_[index].output;
+        if (plan_.buffers_[slot].reuse_from) return false;
+        for (std::size_t i = 0; i < index; ++i)
+            if (plan_.nodes_[i].output == slot) return false;
+        return true;
+    }
+
     exstl::Result<void> end_expr() override
     {
         if (std::exchange(local_, false))
         {
             if (region_start_ == plan_.nodes_.size()) EX_FAIL("program: empty expression region");
             for (auto i = region_start_; i < plan_.nodes_.size(); ++i)
-                if (plan_.nodes_[i].op != Op::Into && plan_.nodes_[i].op != Op::Eval)
-                    EX_FAIL("program: non-expression in local region");
+            {
+                const Op op = plan_.nodes_[i].op;
+                if (op == Op::Into || op == Op::Eval) continue;
+                if (op == Op::Reduce && reduce_lands_in_fresh_storage_(i)) continue;
+                EX_FAIL("program: non-expression in local region");
+            }
             plan_.nodes_[region_start_].begin_local = true;
             plan_.nodes_.back().ends_region = true;
             return {};
