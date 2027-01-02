@@ -1164,6 +1164,21 @@ struct DispatchEnumeration
     // 切了之后划分不变（实测）：这条边已经是动作边界，不是失败。
     std::vector<DispatchCut> already_separate;
     std::size_t duplicate_tables = 0;            // 与更早候选划分相同（已去重）
+
+    // ── D04：选择与只读披露（默认不参与任何行为）─────────────────────────
+    // 两个入口都只读本枚举 + 图：不改候选表、不碰引擎、不计时、不读环境变量。
+    // 派发路径不调用 ⇒ 默认路径一个分支都不多（无观测、无选择）。
+    //
+    // select_cuts：确定性纯函数（判据与平局全序见 dispatch_split_detail 的头注），
+    // 返回选中那张表**相对不切**多施加的切点集 —— 整段融合 = 空集、边界切口 =
+    // 那一条边、逐节点 = 全部依赖边。基枚举自带的 base_cuts 不在返回值里（它们
+    // 本来就由调用方持有）。找不到可证的更优划分 ⇒ 返回空集，理由写进 *why。
+    //
+    // disclose：稳定文本（谁被选中、为什么、被拒候选的最先失败条件）。只给诊断与
+    // 测试读；承诺"同输入同输出"，不承诺机器可解析的长期格式。
+    [[nodiscard]] std::vector<DispatchCut> select_cuts(const ExprGraph& g,
+                                                       std::string* why = nullptr) const;
+    [[nodiscard]] std::string disclose(const ExprGraph& g) const;
 };
 
 [[nodiscard]] inline DispatchEnumeration
@@ -2213,6 +2228,266 @@ estimate_dispatch_cost(const ExprGraph& g, std::span<const FusedKernel> actions)
     return out;
 }
 
+// ── D04 选择：判据、平局全序与披露的唯一实现（内部命名空间，不导出）─────────
+// 判据三档，顺序即优先级（前一档不满足就不进入后一档）：
+//   ① 硬约束：每张候选表按**唯一合法性权威** dispatch_actions_legal 重判。"挂在
+//      候选表里"不等于"可执行"——枚举器只准入它判过的表，但候选表也可能由调用方
+//      手工装配；非法的一律不参与比较，第一处失败条件进披露。
+//   ② 静态代价：estimate_dispatch_cost 的四维（派发数 / 指令数 / 边界物化 /
+//      外部读写）按 DispatchCostEstimate::dominates 求 Pareto 前沿——无权重、无
+//      阈值，不表达"哪个更快"，只表达"哪个不必实测就能排除"。
+//   ③ 平局：前沿内按显式全序取最小。全序 = 派发数 → 边界流量 → 指令数 → 外部
+//      读写 → 切点数 → 划分成员序 → 候选种类 → 切口。全部是结构/整数量，与候选
+//      到达顺序无关（铁律 8：同一批候选换个顺序必须选出同一张表）。
+//
+// 采用规则（"找不到证明保留原序"）：非空切点集只有在**严格支配不切基线**时才被
+// 采用。基线另外三维按节点守恒——每个节点恰好是一个动作的 tail（输出写一次）、
+// 每条外部输入只被它自己的消费者读一次、指令数随节点走——所以切分唯一可能的收益
+// 方向是派发数变少；证明不了就返回空集（不切 = 融合器的答案）。基线缺失（调用方
+// 只交了切分表）时退化为"前沿全序取最小"，理由里如实写明这不是证明。
+namespace dispatch_split_detail
+{
+
+// 候选表**相对不切**多施加的切点集（枚举序 → 排序去重，便于直接进计划键）。
+[[nodiscard]] inline std::vector<DispatchCut> extra_cuts(const ExprGraph& g,
+                                                         const DispatchCandidate& c)
+{
+    std::vector<DispatchCut> cuts;
+    if (c.kind == DispatchCandidateKind::WholeFusion) return cuts;
+    if (c.kind == DispatchCandidateKind::BoundaryCut)
+    {
+        if (c.cut.producer >= 0 && c.cut.consumer >= 0) cuts.push_back(c.cut);
+        return cuts;
+    }
+    // 逐节点表 = 每条依赖边都切开（与枚举器产出它的方式同源）。
+    for (std::size_t i = 0; i < g.nodes.size(); ++i)
+        for (const int dep : g.nodes[i].dep_of_input)
+            if (dep >= 0) cuts.emplace_back(dep, static_cast<int>(i));
+    std::sort(cuts.begin(), cuts.end());
+    cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+    return cuts;
+}
+
+[[nodiscard]] inline const char* kind_name(DispatchCandidateKind k) noexcept
+{
+    switch (k)
+    {
+    case DispatchCandidateKind::WholeFusion:
+        return "whole-fusion";
+    case DispatchCandidateKind::PerNode:
+        return "per-node";
+    case DispatchCandidateKind::BoundaryCut:
+        return "boundary-cut";
+    }
+    return "unknown";
+}
+
+[[nodiscard]] inline std::uint64_t flow_bytes(const DispatchCostEstimate& c) noexcept
+{ return c.boundary_bytes + c.boundary_read_bytes; }
+
+[[nodiscard]] inline std::uint64_t io_bytes(const DispatchCostEstimate& c) noexcept
+{ return c.external_read_bytes + c.output_write_bytes; }
+
+// 划分比较（长度定界 + 逐动作成员序）：严格弱序，且只依赖表内容。
+[[nodiscard]] inline int compare_partition(const std::vector<FusedKernel>& a,
+                                           const std::vector<FusedKernel>& b) noexcept
+{
+    if (a.size() != b.size()) return a.size() < b.size() ? -1 : 1;
+    for (std::size_t k = 0; k < a.size(); ++k)
+    {
+        if (a[k].members == b[k].members) continue;
+        return a[k].members < b[k].members ? -1 : 1;
+    }
+    return 0;
+}
+
+struct Choice
+{
+    bool adopted = false; // true = 采用非空切点集
+    std::size_t candidate = 0; // 选中的候选下标（candidates 序）
+    std::vector<DispatchCut> cuts; // adopted 时的切点集；否则空
+    DispatchCostEstimate cost; // 选中候选的静态代价（未选中时为零值）
+    std::size_t considered = 0; // 过了硬约束、进入代价比较的候选数
+    std::string reason; // 选择理由 / 空集理由（稳定文本）
+    std::vector<std::string> rejected; // 未参与比较的最先失败条件（含原枚举的）
+};
+
+[[nodiscard]] inline Choice choose(const ExprGraph& g, const DispatchEnumeration& e)
+{
+    Choice out;
+    out.rejected.reserve(e.rejected.size());
+    for (const DispatchRejection& r : e.rejected)
+        out.rejected.push_back(r.reason);
+
+    const auto no_candidate_reason = [&out]() -> std::string
+    {
+        if (out.rejected.empty()) return "没有合法候选（枚举为空）";
+        return "没有合法候选，最先失败条件：" + out.rejected.front();
+    };
+
+    if (g.nodes.empty())
+    {
+        out.reason = "空图没有候选（没有可切的依赖边）";
+        return out;
+    }
+    if (e.candidates.empty())
+    {
+        out.reason = no_candidate_reason();
+        return out;
+    }
+
+    // ① 硬约束 → ② 静态代价。两趟失败都只意味着"这个候选被拒"，不是函数失败，
+    // 所以这里不用传播宏（EX_TRY 会把整张表一起带走）。
+    struct Scored
+    {
+        std::size_t index = 0;
+        DispatchCostEstimate cost;
+        std::size_t cut_count = 0;
+    };
+    std::vector<Scored> scored;
+    scored.reserve(e.candidates.size());
+    for (std::size_t i = 0; i < e.candidates.size(); ++i)
+    {
+        const DispatchLegality legal = dispatch_actions_legal(g, e.candidates[i].actions);
+        if (!legal.legal)
+        {
+            out.rejected.push_back("候选 " + std::to_string(i) + " 非法：" + legal.reason);
+            continue;
+        }
+        exstl::Result<DispatchCostEstimate> est =
+            estimate_dispatch_cost(g, e.candidates[i].actions);
+        if (!est)
+        {
+            out.rejected.push_back("候选 " + std::to_string(i) + " 代价不可估：" +
+                                   est.error().message);
+            continue;
+        }
+        scored.push_back(Scored{i, std::move(*est), extra_cuts(g, e.candidates[i]).size()});
+    }
+    if (scored.empty())
+    {
+        out.reason = no_candidate_reason();
+        return out;
+    }
+    out.considered = scored.size();
+
+    // Pareto 前沿（四维、无权重）。相等代价的候选互不支配，全部留在前沿里。
+    std::vector<std::size_t> front;
+    front.reserve(scored.size());
+    for (std::size_t i = 0; i < scored.size(); ++i)
+    {
+        bool dominated = false;
+        for (std::size_t j = 0; j < scored.size() && !dominated; ++j)
+            if (i != j && scored[j].cost.dominates(scored[i].cost)) dominated = true;
+        if (!dominated) front.push_back(i);
+    }
+    EX_ASSERT_ALWAYS(!front.empty(), "切分选择：Pareto 偏序无环，前沿不可能为空");
+
+    // ③ 前沿内全序最小：显式逐字段比较，不依赖 front 的填充顺序。
+    const auto less = [&scored, &e](std::size_t a, std::size_t b) -> bool
+    {
+        const DispatchCostEstimate& ca = scored[a].cost;
+        const DispatchCostEstimate& cb = scored[b].cost;
+        if (ca.dispatch_count != cb.dispatch_count) return ca.dispatch_count < cb.dispatch_count;
+        if (flow_bytes(ca) != flow_bytes(cb)) return flow_bytes(ca) < flow_bytes(cb);
+        if (ca.total_instrs != cb.total_instrs) return ca.total_instrs < cb.total_instrs;
+        if (io_bytes(ca) != io_bytes(cb)) return io_bytes(ca) < io_bytes(cb);
+        if (scored[a].cut_count != scored[b].cut_count)
+            return scored[a].cut_count < scored[b].cut_count;
+        const DispatchCandidate& da = e.candidates[scored[a].index];
+        const DispatchCandidate& db = e.candidates[scored[b].index];
+        const int part = compare_partition(da.actions, db.actions);
+        if (part != 0) return part < 0;
+        if (da.kind != db.kind) return static_cast<int>(da.kind) < static_cast<int>(db.kind);
+        if (da.cut.producer != db.cut.producer) return da.cut.producer < db.cut.producer;
+        return da.cut.consumer < db.cut.consumer;
+    };
+    std::size_t best = front.front();
+    for (const std::size_t k : front)
+        if (less(k, best)) best = k;
+
+    const Scored& pick = scored[best];
+    out.candidate = pick.index;
+    out.cost = pick.cost;
+    std::vector<DispatchCut> pick_cuts = extra_cuts(g, e.candidates[pick.index]);
+
+    // 不切基线 = 融合器的答案（整段融合候选）。
+    const Scored* base = nullptr;
+    for (const Scored& s : scored)
+        if (e.candidates[s.index].kind == DispatchCandidateKind::WholeFusion)
+        {
+            base = &s;
+            break;
+        }
+    if (base == nullptr)
+    {
+        // 没有不切基线可比：只能按全序取最小，理由里如实说明这不是证明。
+        out.adopted = !pick_cuts.empty();
+        out.cuts = std::move(pick_cuts);
+        out.reason = "没有不切基线可比较，按静态代价全序取候选 " + std::to_string(pick.index) +
+                     "（" + kind_name(e.candidates[pick.index].kind) + "）";
+        return out;
+    }
+    if (pick.index == base->index || pick_cuts.empty())
+    {
+        out.reason = "不切基线在前沿且居全序最前（切分不能证明更少派发，保留原序）";
+        return out;
+    }
+    if (pick.cost.dominates(base->cost))
+    {
+        out.adopted = true;
+        out.cuts = std::move(pick_cuts);
+        out.reason = "候选 " + std::to_string(pick.index) + "（" +
+                     kind_name(e.candidates[pick.index].kind) + "）严格支配不切基线";
+        return out;
+    }
+    out.reason = "前沿里的切分候选没有严格支配不切基线（收益方向未证明，保留原序）";
+    return out;
+}
+
+} // namespace dispatch_split_detail
+
+[[nodiscard]] inline std::vector<DispatchCut>
+DispatchEnumeration::select_cuts(const ExprGraph& g, std::string* why) const
+{
+    const dispatch_split_detail::Choice c = dispatch_split_detail::choose(g, *this);
+    if (why != nullptr) *why = c.reason;
+    return c.cuts;
+}
+
+[[nodiscard]] inline std::string DispatchEnumeration::disclose(const ExprGraph& g) const
+{
+    const dispatch_split_detail::Choice c = dispatch_split_detail::choose(g, *this);
+    std::string out;
+    out += "[d04-split] nodes=" + std::to_string(g.nodes.size()) +
+           " candidates=" + std::to_string(candidates.size()) +
+           " considered=" + std::to_string(c.considered) +
+           " rejected=" + std::to_string(c.rejected.size()) +
+           " already-separate=" + std::to_string(already_separate.size()) +
+           " duplicates=" + std::to_string(duplicate_tables) +
+           " pick=" + std::to_string(c.candidate) + " kind=" +
+           (candidates.empty()
+                ? std::string("-")
+                : std::string(dispatch_split_detail::kind_name(candidates[c.candidate].kind))) +
+           " adopted=" + (c.adopted ? "1" : "0") +
+           " dispatch=" + std::to_string(c.cost.dispatch_count) +
+           " cuts=" + std::to_string(c.cuts.size()) + "\n";
+    out += "[d04-split] why: " + c.reason + "\n";
+    for (std::size_t i = 0; i < candidates.size(); ++i)
+    {
+        const DispatchCandidate& cd = candidates[i];
+        std::string cut_txt = "-";
+        if (cd.kind == DispatchCandidateKind::BoundaryCut)
+            cut_txt = std::to_string(cd.cut.producer) + " -> " + std::to_string(cd.cut.consumer);
+        out += "[d04-split] cand " + std::to_string(i) + ": " +
+               dispatch_split_detail::kind_name(cd.kind) +
+               " actions=" + std::to_string(cd.actions.size()) + " cut=" + cut_txt + "\n";
+    }
+    for (std::size_t i = 0; i < c.rejected.size(); ++i)
+        out += "[d04-split] reject " + std::to_string(i) + ": " + c.rejected[i] + "\n";
+    return out;
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 //  P2-12 图级缓存跨 step 复用
 //
@@ -2328,6 +2603,32 @@ struct FusedKernelPlan
         }
     }
     return h;
+}
+
+// ── 引擎侧取"本帧选中切点集"的唯一入口（D04/E5 的消费端）──────────────────
+// 选择是**结构**的纯函数（DispatchEnumeration::select_cuts），所以按不含切分的
+// 结构键记忆化一层就够：命中只花一次结构键 + 一次查找；未命中才跑候选枚举（枚举
+// 成本 = 每条依赖边一趟融合，见 enumerate_dispatch_candidates 头注）。
+// 与 graph_plan_cache / canon_key_memo 同口径：thread_local、超限清空、**按值
+// 返回**（清空会让容器内引用失效；一次小向量拷贝远小于一次枚举）。空图直接返回
+// 空集，连结构键都不算。
+//
+// 已知副作用（登记，不是缺陷）：未命中时的 e+2 趟融合会走 fuse_expr_graph 的
+// NN_IRC_TRACE 打印，于是在 trace 会话里能看到"从未成为派发"的融合决策行。发生
+// 频率 = 每个新结构一次（记忆化后不再出现）。
+inline constexpr std::size_t DISPATCH_CUT_MEMO_MAX = 512;
+
+[[nodiscard]] inline std::vector<DispatchCut> selected_dispatch_cuts(const ExprGraph& g)
+{
+    if (g.nodes.empty()) return {};
+    static thread_local std::unordered_map<std::uint64_t, std::vector<DispatchCut>> memo;
+    const std::uint64_t base = graph_cache_key(g);
+    const auto it = memo.find(base);
+    if (it != memo.end()) return it->second;
+    std::vector<DispatchCut> cuts = enumerate_dispatch_candidates(g).select_cuts(g);
+    if (memo.size() >= DISPATCH_CUT_MEMO_MAX) memo.clear(); // 同 graph_plan_cache 口径
+    memo.emplace(base, cuts);
+    return cuts;
 }
 
 // 从 fused kernel 提取计划（不含运行时张量）。

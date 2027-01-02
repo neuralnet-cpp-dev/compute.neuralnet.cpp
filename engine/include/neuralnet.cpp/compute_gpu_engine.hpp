@@ -2830,12 +2830,14 @@ private:
         // （instantiate_plan_into），稳态不再每 step 为每个 kernel 重新分配
         // vector；执行序重排改为**就地 swap**（同样保留各 kernel 的容量）。
         auto& gcache = fused::graph_plan_cache();
-        // E5（D04 接缝）：切点集进计划键。本引擎当前**没有**切点选择能力——
-        // `enumerate_dispatch_candidates` 产出的候选表尚未被派发路径消费（该枚举器
-        // 自己登记了"尚未接线"），所以本帧恒空：空集在键里一个字都不混 ⇒ 与旧键
-        // 逐字节相同、计划缓存语义不变。接入选择器时把这里换成本帧**实际选中**的
-        // 切点集；禁止在此伪造选择器。
-        const std::span<const DispatchCut> frame_cuts{};
+        // E5（D04 接缝）：切点集进计划键，取自**确定性选择器**
+        // （`selected_dispatch_cuts`；判据与平局全序见 expr_graph.hpp 的
+        // dispatch_split_detail 头注）。选择是结构的纯函数并按结构键记忆化，命中
+        // 只多一次结构键 + 一次查找。空集在键里一个字都不混（graph_cache_key 的
+        // E5 段）⇒ 选择器返回空集时与接入前的键逐字节相同、计划缓存语义不变；
+        // 非空时切分同时进键与融合（下面 miss 分支用同一份 frame_cuts），命中才
+        // 不会沿用上一版的划分。
+        const std::vector<DispatchCut> frame_cuts = selected_dispatch_cuts(g);
         const std::uint64_t gkey = graph_cache_key(g, frame_cuts);
         static thread_local std::vector<FusedKernel> kernels_scratch;
         std::vector<FusedKernel>& kernels = kernels_scratch;
@@ -2863,7 +2865,8 @@ private:
         }
         else
         {
-            kernels = fuse_expr_graph(g);
+            // 与计划键同一份切点集：键里的切分身份必须就是这次融合所用的切分。
+            kernels = fuse_expr_graph(g, frame_cuts);
             std::vector<FusedKernelPlan> plans;
             plans.reserve(kernels.size());
             for (const auto& k : kernels)
