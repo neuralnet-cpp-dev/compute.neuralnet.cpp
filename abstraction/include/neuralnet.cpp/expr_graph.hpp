@@ -45,6 +45,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include <exstl/assert.hpp>   // EX_ASSERT_ALWAYS（D04 归约切点的结构不变量）
+
 #include "compute_tensor.hpp"
 #include "core_domain.hpp"
 #include "core_env.hpp"   // RV-09：环境变量读取唯一入口
@@ -1243,6 +1245,362 @@ enumerate_dispatch_candidates(const ExprGraph& g, std::span<const DispatchCut> b
             DispatchCandidate{DispatchCandidateKind::BoundaryCut, cut, std::move(table)},
             "边界切口 (" + std::to_string(cut.producer) + " → " + std::to_string(cut.consumer) +
                 ")");
+    }
+    return out;
+}
+
+// ── 归约切点（D04 第二轮后半：C4/C5）──────────────────────────────────────
+// 只回答"一条归约能不能按行分段、再用同种归约把段结果合并"，不回答"切了快不快"
+// （代价模型的事）。可切的代数条件 = 结合 + 交换 + 有单位元，因此只有求和类与
+// max 类；顺序即数学的形态一律拒绝并给理由（D04 第三轮：无法证明归约次序合法就
+// 拒绝更长方案）。
+//
+// **扫描类不进图**：`ScanPrefix` / `ScanSuffix` / `OuterCol` / `Scatter` 是引擎原语
+// （`ModelProgram::Op` 已把它们登记为禁区），`begin_expr` 只拦 eval_expr 族、不录
+// 这些原语，所以本函数看不到那样的节点，也不复制 model_program 里那份禁区表。
+// 它们在 ExprSpec 里的可表达等价形态是"归约体按行位置取值"（`Row`/`Batch` 操作数、
+// 行坐标视图 = 读取地址含行号、背块状态的 fold = 三态合并）——三者都按同一条结构判据
+// （行域不可平移）拒绝，判据见 probe。
+//
+// 段 = 归约的**行域**被分成 k 个升序区间（列归约沿 r 累加，只有行域可切）。为什么
+// 段不是"同一节点写多次"：`dispatch_actions_legal` 要求每个节点恰好属于一个动作，
+// 所以候选表里归约节点仍只出现一次，段是**被重放的派发**（从 `first_action` 起
+// `segment_actions` 个动作，重放时用 `RowAccess(offset, mod)` 给出本段的行偏移）。
+// 于是同一张 `actions` 承载多个段数：**段数不同 = 不同候选**，本函数不按表去重。
+//
+// 未实现（显式登记，不得当成已通过）：① 合并派发本身（`execute_fused_graph` 与
+// 计划缓存都不消费候选表）；② `merge_node != -1` 的形态——IR 没有把段输出堆成一行
+// 网格的节点种类，对已归约的 (1,cols) 向量再归约是恒等，故今日恒 -1；③ 三态合并
+// （logsumexp / fold，属 D03）；④ "先把生产者物化、再只对归约动作分段"的另一种
+// 切法（它不需要"生产者无第二消费者"这条前提，成本口径也不同）；⑤ matmul 头归约
+// （行域是 batch 内 M，切分必须对齐 batch 边界 = 位置分块，归 D02）。
+enum class ReductionKind : std::uint8_t
+{
+    Sum,
+    Max,
+};
+
+struct ReductionSplitCandidate
+{
+    int reduce_node = -1;
+    ReductionKind kind = ReductionKind::Sum;
+    int segments = 0;
+    std::vector<int> segment_rows;     // 每段覆盖的输入行数（行序升序）
+    int merge_node = -1;               // -1 = 合并由"对段输出再做同种归约"表达
+    std::vector<FusedKernel> actions;  // 被切的动作表（与 DispatchCandidate 同形态）
+    int first_action = -1;             // 段重放的动作起点（actions 下标）
+    int segment_actions = 0;           // 每段重放的动作个数（今日恒 1，见上）
+};
+
+struct ReductionSplitRejection
+{
+    int reduce_node = -1;  // -1 = 表级拒绝（动作表本身非法，切任何归约都无从谈起）
+    std::string reason;
+};
+
+struct ReductionSplitEnumeration
+{
+    // 按 reduce_node 升序分组，组内按段数**降序**（段数多 = 切得细，排在前）。
+    std::vector<ReductionSplitCandidate> candidates;
+    std::vector<ReductionSplitRejection> rejected;
+};
+
+namespace reduction_split_detail
+{
+
+// 节点 → 消费者表（与 fuse_expr_graph 的 consumers 同口径：dep_of_input 引用）。
+[[nodiscard]] inline std::vector<std::vector<int>> consumers_of(const ExprGraph& g)
+{
+    std::vector<std::vector<int>> consumers(g.nodes.size());
+    for (std::size_t i = 0; i < g.nodes.size(); ++i)
+        for (const int dep : g.nodes[i].dep_of_input)
+            if (dep >= 0) consumers[static_cast<std::size_t>(dep)].push_back(static_cast<int>(i));
+    return consumers;
+}
+
+// 一个节点作为归约切点对象的判定结果。`is_reduction == false` = 该节点根本不是
+// 归约（逐元素节点不该被记成"拒绝"）；`is_reduction && !splittable` = 是归约但
+// 按结构不能切，`reason` 是第一处失败条件。
+struct ReductionProbe
+{
+    bool is_reduction = false;
+    bool splittable = false;
+    ReductionKind kind = ReductionKind::Sum;
+    std::string reason;
+};
+
+// 归约体是否**按行位置取值**（ExprSpec 里"顺序即数学"的可表达形态）：
+//   · `Row` / `Batch` 操作数：行号/批次下标直接参与算术，分段后索引域被平移；
+//   · 行坐标视图：RotateHalf（块内位置）、RowMod / RowAccess（按行取模+偏移）、
+//     Transpose（读取地址含行号）、GroupedReduce*（按行分组）、RowBroadcast
+//     （按行号取小向量）、BatchMod / BatchCol（按行派生出的批次下标取值）。
+// 白名单之外的视图一律按行位置相关处理：新增视图种类必须显式评审其可切性，
+// 不靠"没列进黑名单"默认放行。
+[[nodiscard]] inline const char* row_indexed_reason(const ExprSpec& s)
+{
+    for (const auto& v : s.views)
+    {
+        const auto vk = static_cast<ExprViewKind>(v.kind);
+        if (vk == ExprViewKind::Linear || vk == ExprViewKind::HeadGroup ||
+            vk == ExprViewKind::ColBroadcast || vk == ExprViewKind::RowGather)
+            continue;
+        return "reduction body reads rows through a position-dependent view, "
+               "banding would shift the row domain";
+    }
+    for (const auto& in : s.instrs)
+    {
+        const ExprOperand* ops[3] = {&in.a, &in.b, &in.c};
+        const std::size_t nops = expr_instr_num_operands(static_cast<ExprOp>(in.op));
+        for (std::size_t o = 0; o < nops; ++o)
+        {
+            const auto k = ops[o]->kind;
+            if (k == static_cast<std::uint8_t>(ExprOperandKind::Row) ||
+                k == static_cast<std::uint8_t>(ExprOperandKind::Batch))
+                return "reduction body reads the row index (order-bearing scan), "
+                       "banding shifts the index domain";
+        }
+    }
+    return nullptr;
+}
+
+// 该节点是不是"可切的列归约"：全部判据都是结构判据（归约轴 / 输出形态 / 末指令 /
+// 归约种类 / 归约贡献个数 / 行位置相关），不含形状常量、层名、文件名与设备量。
+[[nodiscard]] inline ReductionProbe probe_reduction(const ExprGraphNode& n)
+{
+    ReductionProbe p;
+    const ExprSpec& s = n.spec;
+
+    // ① fold = 背块状态的归约（logsumexp 三态合并的唯一形态），归 D03
+    if (s.fold)
+    {
+        p.is_reduction = true;
+        p.reason = "logsumexp three-state state merge belongs to the deduction card, deferred";
+        return p;
+    }
+    const int axis = expr_spec_reduce_axis(s);
+    if (axis == -1) return p;   // 逐元素节点：不是归约，不进 rejected
+    p.is_reduction = true;
+    if (axis == -2)
+    {
+        p.reason = "expression mixes row and column reductions";
+        return p;
+    }
+    if (axis == 0)
+    {
+        p.reason = "reduction axis is row-wise, only column reductions are splittable";
+        return p;
+    }
+    // ② 归约向量必须是节点输出：广播项（如 x / colsum(x) 的整网格输出）不是可切的归约
+    if (!n.vector_out)
+    {
+        p.reason = "column reduction is a broadcast term, the node output is the full grid";
+        return p;
+    }
+    // ③ 末指令必须是列归约（引擎的向量输出语义：末指令为归约时直接取归约向量）
+    if (s.instrs.empty())
+    {
+        p.reason = "column reduction is a view reduction, not a trailing reduction of the output";
+        return p;
+    }
+    const ExprOp last_op = static_cast<ExprOp>(s.instrs.back().op);
+    if (!expr_op_is_reduce(last_op))
+    {
+        p.reason = "reduction is not the trailing instruction of the output vector";
+        return p;
+    }
+    if (!expr_op_reduces_cols(last_op))
+    {
+        p.reason = "trailing instruction reduces the row axis, the column reduction is a broadcast term";
+        return p;
+    }
+    p.kind = (last_op == ExprOp::ColMax) ? ReductionKind::Max : ReductionKind::Sum;
+    // ④ 除末指令外不得再有归约贡献：体里的归约按段算会缩小域（静默错值）
+    std::size_t contributions = 0;
+    for (const auto& v : s.views)
+        if (expr_view_is_reduce(static_cast<ExprViewKind>(v.kind))) ++contributions;
+    for (const auto& in : s.instrs)
+        if (expr_op_is_reduce(static_cast<ExprOp>(in.op))) ++contributions;
+    if (contributions != 1)
+    {
+        p.reason = "expression carries another row-domain reduction, per-segment domains would shrink";
+        return p;
+    }
+    // ⑤ 顺序即数学的形态
+    if (const char* why = row_indexed_reason(s))
+    {
+        p.reason = why;
+        return p;
+    }
+    // ⑥ matmul 头的行域是 batch 内 M，切分要对齐 batch 边界 = 位置分块（D02）
+    if (s.matmul)
+    {
+        p.reason = "matmul-headed reduction needs position blocking, owned by the streaming loss card";
+        return p;
+    }
+    // ⑦ 至少要 2 行才可能有 2 段（段数 1 = 没切，不是候选）
+    if (n.rows < 2)
+    {
+        p.reason = "segment count 1 is the unsplit baseline";
+        return p;
+    }
+    p.splittable = true;
+    return p;
+}
+
+// 段行数 = 等分 + 余数摊到前若干段：每段至少 1 行、段序 = 行序升序、和 = 行数。
+// 不引入设备量（工作组大小/寄存器）——那些属代价模型。
+[[nodiscard]] inline std::vector<int> band_rows(std::size_t rows, int segments)
+{
+    if (segments <= 0) return {};
+    const auto k = static_cast<std::size_t>(segments);
+    std::vector<int> out(k, 0);
+    const std::size_t base = rows / k;
+    const std::size_t rem = rows % k;
+    for (std::size_t i = 0; i < k; ++i)
+        out[i] = static_cast<int>(base + (i < rem ? 1 : 0));
+    return out;
+}
+
+// 段划分不变量：非空、每段 > 0、和 = 输入行数（升序由生成序给出）。
+[[nodiscard]] inline bool partition_covers(const std::vector<int>& parts, std::size_t rows)
+{
+    if (parts.empty()) return false;
+    std::size_t sum = 0;
+    for (const int v : parts)
+    {
+        if (v <= 0) return false;
+        sum += static_cast<std::size_t>(v);
+    }
+    return sum == rows;
+}
+
+// 段重放的闭包：被重放的成员（归约节点除外）不得有动作外的消费者——重放会复制
+// 它的计算，并让外部读者只看到某一段的值（静默错值）；也不得是目标传递节点
+// （写穿到图外持久存储的成员被重放一次就等于把那份存储写成某一段的值）。
+[[nodiscard]] inline const char* replay_not_closed(const ExprGraph& g, const FusedKernel& act,
+                                                   const std::vector<std::vector<int>>& consumers)
+{
+    for (const int m : act.members)
+    {
+        if (m == act.tail) continue;   // 尾节点即将归约，其输出由合并写回（见下一条）
+        const auto mi = static_cast<std::size_t>(m);
+        if (g.nodes[mi].dst_id != 0)
+            return "a replayed member writes a persistent target, banding would split those writes";
+        for (const int c : consumers[mi])
+        {
+            bool inside = false;
+            for (const int mm : act.members)
+                if (mm == c) { inside = true; break; }
+            if (!inside)
+                return "a replayed member has another consumer, splitting would duplicate work";
+        }
+    }
+    return nullptr;
+}
+
+} // namespace reduction_split_detail
+
+[[nodiscard]] inline ReductionSplitEnumeration
+enumerate_reduction_splits(const ExprGraph& g, std::span<const FusedKernel> base_actions)
+{
+    ReductionSplitEnumeration out;
+    if (g.nodes.empty()) return out;
+
+    // 动作表只有一个生产者（fuse_expr_graph）：空入参 = 融合器的答案，本函数不拼 spec
+    const std::vector<FusedKernel> owned_base =
+        base_actions.empty() ? fuse_expr_graph(g) : std::vector<FusedKernel>{};
+    const std::span<const FusedKernel> table =
+        base_actions.empty() ? std::span<const FusedKernel>{owned_base} : base_actions;
+
+    // 判据唯一权威：表本身非法就没有归约切点可谈（切分只放松约束，不救非法表）
+    const DispatchLegality legal = dispatch_actions_legal(g, table);
+    if (!legal.legal)
+    {
+        out.rejected.push_back(
+            ReductionSplitRejection{-1, "base action table is not legal: " + legal.reason});
+        return out;
+    }
+
+    const std::vector<std::vector<int>> consumers = reduction_split_detail::consumers_of(g);
+
+    for (int r = 0; r < static_cast<int>(g.nodes.size()); ++r)
+    {
+        const auto ri = static_cast<std::size_t>(r);
+        const reduction_split_detail::ReductionProbe probe =
+            reduction_split_detail::probe_reduction(g.nodes[ri]);
+        if (!probe.is_reduction) continue;   // 逐元素节点：不是归约，不进 rejected
+        if (!probe.splittable)
+        {
+            out.rejected.push_back(ReductionSplitRejection{r, probe.reason});
+            continue;
+        }
+
+        // 归约节点所在的动作：判据已证覆盖唯一，找不到就是判据与枚举不一致
+        int act = -1;
+        for (std::size_t k = 0; k < table.size(); ++k)
+            for (const int m : table[k].members)
+                if (m == r) act = static_cast<int>(k);
+        EX_ASSERT_ALWAYS(act >= 0,
+                         "归约切点：判据已证每个节点恰好属于一个动作，归约节点却不在任何动作里");
+
+        const FusedKernel& act_k = table[static_cast<std::size_t>(act)];
+        // 重放的动作必须以归约节点为尾：同动作内的融合消费者（归约头 + 广播应用）
+        // 会读到本段的部分值，而它要的是合并后的完整归约
+        if (act_k.tail != r)
+        {
+            out.rejected.push_back(ReductionSplitRejection{
+                r, "reduction is not the tail of its action, a fused consumer would read band partials"});
+            continue;
+        }
+        if (const char* why = reduction_split_detail::replay_not_closed(g, act_k, consumers))
+        {
+            out.rejected.push_back(ReductionSplitRejection{r, why});
+            continue;
+        }
+        // 归约的输入生产者不得有第二消费者：段读要按行偏移取该存储，本轮不证明
+        // 那份布局能同时服务别的读者（跨动作时同样拒绝，见文件头的未实现 ④）
+        bool shared = false;
+        for (const int dep : g.nodes[ri].dep_of_input)
+            if (dep >= 0 && consumers[static_cast<std::size_t>(dep)].size() != 1) shared = true;
+        if (shared)
+        {
+            out.rejected.push_back(ReductionSplitRejection{
+                r, "reduced input has another consumer, splitting would duplicate work"});
+            continue;
+        }
+
+        // 段数上限：每段至少一行（= 一个非空归约）；段序列重放的总指令量
+        // segments * 段动作指令数 不得超过既有指令预算 EXPR_MAX_INSTRS（不引入设备量）
+        const std::size_t rows = g.nodes[ri].rows;
+        const std::size_t band_instrs = std::max<std::size_t>(1, act_k.spec.instrs.size());
+        const std::size_t max_segments = std::min(rows, EXPR_MAX_INSTRS / band_instrs);
+        if (max_segments < 2)
+        {
+            out.rejected.push_back(ReductionSplitRejection{
+                r, "segment count 1 is the unsplit baseline"});
+            continue;
+        }
+        // 降序：段数多 = 切得细，排在前（每档都是独立候选，同一张表不去重）
+        for (std::size_t seg = max_segments; seg >= 2; --seg)
+        {
+            std::vector<int> parts = reduction_split_detail::band_rows(rows, static_cast<int>(seg));
+            if (!reduction_split_detail::partition_covers(parts, rows))
+            {
+                out.rejected.push_back(ReductionSplitRejection{
+                    r, "segment partition is not a positive ascending cover of the input rows"});
+                break;   // 段数再小也不会更好，这一档之后的划分问题属生成器缺陷
+            }
+            ReductionSplitCandidate c;
+            c.reduce_node = r;
+            c.kind = probe.kind;
+            c.segments = static_cast<int>(seg);
+            c.segment_rows = std::move(parts);
+            c.merge_node = -1;
+            c.actions.assign(table.begin(), table.end());
+            c.first_action = act;
+            c.segment_actions = 1;
+            out.candidates.push_back(std::move(c));
+        }
     }
     return out;
 }
